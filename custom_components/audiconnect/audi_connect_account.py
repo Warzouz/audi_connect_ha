@@ -1397,6 +1397,9 @@ class AudiConnectVehicle:
         redacted_vin = self._redacted_vin
         if not self.support_trip_data:
             return
+        # The car's own "no" saves the requests. No list at all is not a no.
+        if self.has_capability("tripStatistics") is False:
+            return
 
         now = datetime.now(UTC)
         mileage = self.mileage
@@ -2704,7 +2707,12 @@ class AudiConnectVehicle:
 
     @property
     def window_heating_active_supported(self) -> bool:
-        return self.window_heating_state is not None
+        """A car that reports the state, or one that has the window-heating
+        setting: either way it has window heating to switch."""
+        return bool(
+            self.window_heating_state is not None
+            or self.climatisation_window_heating_enabled_supported
+        )
 
     @property
     def window_heating_by_location(self) -> dict[str, str] | None:

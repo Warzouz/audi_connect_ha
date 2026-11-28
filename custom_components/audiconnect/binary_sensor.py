@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,33 @@ class AudiBinarySensorEntityDescription(BinarySensorEntityDescription):
     """Describes an Audi binary sensor entity."""
 
     attr_key: str
+    extra_attrs_fn: Callable[[Any], dict[str, Any]] | None = None
+
+
+def _warning_light_attrs(vehicle: Any) -> dict[str, Any]:
+    lights = getattr(vehicle, "warning_lights", None) or []
+    return {
+        "count": len(lights),
+        "messages": [light.get("text") for light in lights if light.get("text")],
+        "lights": lights,
+    }
+
+
+def _remote_access_attrs(vehicle: Any) -> dict[str, Any]:
+    """Which of the reasons applies, since the state only says that one does."""
+    attrs = {
+        "online": getattr(vehicle, "vehicle_online", None),
+        "daily_power_budget_available": getattr(
+            vehicle, "daily_power_budget_available", None
+        ),
+        "daily_power_budget_warning": getattr(
+            vehicle, "daily_power_budget_warning", None
+        ),
+        "low_12v_battery": getattr(vehicle, "low_12v_battery", None),
+        "battery_power_level": getattr(vehicle, "battery_power_level", None),
+        "lv_battery_support": getattr(vehicle, "lv_battery_support", None),
+    }
+    return {k: v for k, v in attrs.items() if v is not None}
 
 
 BINARY_SENSOR_DESCRIPTIONS: tuple[AudiBinarySensorEntityDescription, ...] = (
@@ -184,6 +212,38 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[AudiBinarySensorEntityDescription, ...] = (
         device_class=BinarySensorDeviceClass.MOVING,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
+    AudiBinarySensorEntityDescription(
+        key="warning_lights_active",
+        attr_key="warning_lights_active",
+        name="Warning lights",
+        icon="mdi:car-wrench",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        extra_attrs_fn=_warning_light_attrs,
+    ),
+    AudiBinarySensorEntityDescription(
+        key="low_12v_battery",
+        attr_key="low_12v_battery",
+        name="12 V battery low",
+        icon="mdi:car-battery",
+        device_class=BinarySensorDeviceClass.BATTERY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    AudiBinarySensorEntityDescription(
+        key="vehicle_online",
+        attr_key="vehicle_online",
+        name="Vehicle online",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    AudiBinarySensorEntityDescription(
+        key="remote_access_limited",
+        attr_key="remote_access_limited",
+        name="Remote access limited",
+        icon="mdi:remote-off",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        extra_attrs_fn=_remote_access_attrs,
+    ),
 )
 
 
@@ -193,7 +253,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime_data: AudiRuntimeData = config_entry.runtime_data
-    entities = [
+    entities: list[BinarySensorEntity] = [
         AudiBinarySensor(runtime_data.coordinator, description, vehicle)
         for config_vehicle in runtime_data.account.config_vehicles
         for description in BINARY_SENSOR_DESCRIPTIONS
@@ -205,7 +265,55 @@ async def async_setup_entry(
             description.attr_key,
         )
     ]
+    entities.extend(
+        AudiCloudConnectionSensor(runtime_data.coordinator, config_vehicle.vehicle)
+        for config_vehicle in runtime_data.account.config_vehicles
+    )
     async_add_entities(entities)
+
+
+class AudiCloudConnectionSensor(AudiEntity, BinarySensorEntity):
+    """Whether Home Assistant is still getting this car's data from Audi.
+
+    Every other entity goes unavailable or, worse, keeps its last value when
+    the polling breaks, and neither can be told from a parked car at a glance.
+    This one stays available and says so, with when it last worked and what
+    went wrong since, so an automation can raise the alarm.
+    """
+
+    _attr_translation_key = "cloud_connection"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(
+        self,
+        coordinator: AudiDataUpdateCoordinator,
+        vehicle: Any,
+    ) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = entity_unique_id(
+            vehicle, "binary_sensor", "cloud_connection"
+        )
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def is_on(self) -> bool:
+        return bool(
+            self.coordinator.last_update_success
+            and getattr(self._vehicle, "failed_polls", 0) == 0
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        last = getattr(self._vehicle, "last_successful_poll", None)
+        return {
+            "last_success": last.isoformat() if last is not None else None,
+            "failed_polls": getattr(self._vehicle, "failed_polls", 0),
+            "last_error": getattr(self._vehicle, "last_poll_error", None),
+        }
 
 
 class AudiBinarySensor(AudiEntity, BinarySensorEntity):
@@ -221,6 +329,7 @@ class AudiBinarySensor(AudiEntity, BinarySensorEntity):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
+        self._attr_translation_key = description.key
         self._attr_unique_id = entity_unique_id(
             vehicle, "binary_sensor", description.key
         )
@@ -234,5 +343,11 @@ class AudiBinarySensor(AudiEntity, BinarySensorEntity):
             return val != "Normal"
         return val
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.extra_attrs_fn is not None:
+            return self.entity_description.extra_attrs_fn(self._vehicle)
+        return None
 
-__all__ = ["AudiBinarySensor", "async_setup_entry"]
+
+__all__ = ["AudiBinarySensor", "AudiCloudConnectionSensor", "async_setup_entry"]

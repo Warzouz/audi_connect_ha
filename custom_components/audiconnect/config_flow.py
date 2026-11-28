@@ -32,6 +32,7 @@ from .audi_services import AudiAuthError, AudiTokenRefreshError
 from .const import (
     API_LEVELS,
     AUTH0_REDIRECT_URI,
+    CONF_ADAPTIVE_POLLING,
     CONF_API_LEVEL,
     CONF_FILTER_VINS,
     CONF_PASSWORD,
@@ -43,6 +44,7 @@ from .const import (
     CONF_SPIN,
     CONF_UPDATE_SLEEP,
     CONF_USERNAME,
+    DEFAULT_ADAPTIVE_POLLING,
     DEFAULT_API_LEVEL,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
@@ -521,6 +523,12 @@ class OptionsFlowHandler(OptionsFlow):
                     ): NumberSelector(
                         NumberSelectorConfig(min=MIN_UPDATE_INTERVAL, mode="box")
                     ),
+                    vol.Required(
+                        CONF_ADAPTIVE_POLLING,
+                        default=self.config_entry.options.get(
+                            CONF_ADAPTIVE_POLLING, DEFAULT_ADAPTIVE_POLLING
+                        ),
+                    ): bool,
                     vol.Optional(
                         CONF_FILTER_VINS,
                         default=self.config_entry.options.get(

@@ -93,7 +93,8 @@
           "refresh_vehicle_data_after_action": "Refresh Vehicle Data After Action",
           "update_sleep": "Cloud Refresh Delay",
           "scan_interval": "Scan Interval",
-          "filter_vins": "Excluded VINs"
+          "filter_vins": "Excluded VINs",
+          "adaptive_polling": "Adaptive polling"
         },
         "title": "Audi Connect Options",
         "data_description": {
@@ -101,7 +102,8 @@
           "refresh_vehicle_data_after_action": "Send a vehicle refresh command after every service action (e.g. climate, lock). This is typically not required as the vehicle will check in with the cloud on its own after a command. Each vehicle refresh counts against the API rate limit. To improve responsiveness, increase the Cloud Refresh Delay instead.",
           "update_sleep": "Seconds to wait after a service action before refreshing cloud data. A longer delay gives the vehicle more time to report its updated state to the cloud.",
           "scan_interval": "Minutes between cloud polling updates.",
-          "filter_vins": "Comma-separated VIN list to exclude from setup and updates."
+          "filter_vins": "Comma-separated VIN list to exclude from setup and updates.",
+          "adaptive_polling": "Poll every 5 minutes while the car is charging, climatising or driving, and every 60 minutes overnight while it is parked. The interval above applies the rest of the time. Faster polling is suspended when few API requests remain."
         }
       }
     }
@@ -278,6 +280,357 @@
           "description": "The Audi vehicle to stop the engine on."
         }
       }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "plug_state": {
+        "name": "Plug state"
+      },
+      "plug_lock_state": {
+        "name": "Plug Lock state"
+      },
+      "glass_surface_heating": {
+        "name": "Glass Surface Heating"
+      },
+      "sun_roof": {
+        "name": "Sun roof"
+      },
+      "roof_cover": {
+        "name": "Roof Cover"
+      },
+      "parking_light": {
+        "name": "Parking light"
+      },
+      "any_window_open": {
+        "name": "Windows"
+      },
+      "any_door_unlocked": {
+        "name": "Doors lock"
+      },
+      "any_door_open": {
+        "name": "Doors"
+      },
+      "trunk_unlocked": {
+        "name": "Trunk lock"
+      },
+      "trunk_open": {
+        "name": "Trunk"
+      },
+      "hood_open": {
+        "name": "Hood"
+      },
+      "left_front_door_open": {
+        "name": "Left front door"
+      },
+      "right_front_door_open": {
+        "name": "Right front door"
+      },
+      "left_rear_door_open": {
+        "name": "Left rear door"
+      },
+      "right_rear_door_open": {
+        "name": "Right rear door"
+      },
+      "left_front_window_open": {
+        "name": "Left front window"
+      },
+      "right_front_window_open": {
+        "name": "Right front window"
+      },
+      "left_rear_window_open": {
+        "name": "Left rear window"
+      },
+      "right_rear_window_open": {
+        "name": "Right rear window"
+      },
+      "braking_status": {
+        "name": "Braking status"
+      },
+      "oil_level_binary": {
+        "name": "Oil Level Binary"
+      },
+      "is_moving": {
+        "name": "Is moving"
+      },
+      "warning_lights_active": {
+        "name": "Warning lights"
+      },
+      "low_12v_battery": {
+        "name": "12 V battery low"
+      },
+      "vehicle_online": {
+        "name": "Vehicle online"
+      },
+      "remote_access_limited": {
+        "name": "Remote access limited"
+      },
+      "cloud_connection": {
+        "name": "Audi connection"
+      }
+    },
+    "button": {
+      "refresh_vehicle_data": {
+        "name": "Refresh vehicle data"
+      },
+      "flash_lights": {
+        "name": "Flash lights"
+      },
+      "start_engine": {
+        "name": "Start engine"
+      },
+      "stop_engine": {
+        "name": "Stop engine"
+      }
+    },
+    "climate": {
+      "climatisation": {
+        "name": "Climatisation"
+      }
+    },
+    "device_tracker": {
+      "position": {
+        "name": "Position"
+      }
+    },
+    "lock": {
+      "door_lock": {
+        "name": "Door lock"
+      }
+    },
+    "number": {
+      "target_state_of_charge": {
+        "name": "Global charge target"
+      },
+      "active_charging_profile_target_soc": {
+        "name": "Current location charge target"
+      }
+    },
+    "select": {
+      "charge_mode": {
+        "name": "Charge mode"
+      },
+      "preheat_mode": {
+        "name": "Preheating repeat",
+        "state": {
+          "once": "Once",
+          "weekdays": "Monday to Friday",
+          "daily": "Every day"
+        }
+      }
+    },
+    "sensor": {
+      "last_update_time": {
+        "name": "Last Update"
+      },
+      "shortterm_current": {
+        "name": "ShortTerm Trip Data"
+      },
+      "shortterm_reset": {
+        "name": "ShortTerm Trip User Reset"
+      },
+      "longterm_current": {
+        "name": "LongTerm Trip Data"
+      },
+      "longterm_reset": {
+        "name": "LongTerm Trip User Reset"
+      },
+      "cyclic_current": {
+        "name": "Cyclic Trip Data"
+      },
+      "hv_battery_temperature": {
+        "name": "Battery temperature"
+      },
+      "model": {
+        "name": "Model"
+      },
+      "mileage": {
+        "name": "Mileage"
+      },
+      "service_adblue_distance": {
+        "name": "AdBlue range"
+      },
+      "range": {
+        "name": "Range"
+      },
+      "hybrid_range": {
+        "name": "hybrid Range"
+      },
+      "service_inspection_time": {
+        "name": "Service inspection time"
+      },
+      "service_inspection_distance": {
+        "name": "Service inspection distance"
+      },
+      "oil_change_time": {
+        "name": "Oil change time"
+      },
+      "oil_change_distance": {
+        "name": "Oil change distance"
+      },
+      "oil_level": {
+        "name": "Oil level"
+      },
+      "charging_state": {
+        "name": "Charging state"
+      },
+      "charging_mode": {
+        "name": "Charging mode"
+      },
+      "charging_type": {
+        "name": "Charging type"
+      },
+      "energy_flow": {
+        "name": "Energy flow"
+      },
+      "max_charge_current": {
+        "name": "Max charge current"
+      },
+      "primary_engine_type": {
+        "name": "Primary engine type"
+      },
+      "secondary_engine_type": {
+        "name": "Secondary engine type"
+      },
+      "primary_engine_range": {
+        "name": "Primary engine range"
+      },
+      "secondary_engine_range": {
+        "name": "Secondary engine range"
+      },
+      "primary_engine_range_percent": {
+        "name": "Primary engine Percent"
+      },
+      "car_type": {
+        "name": "Car Type"
+      },
+      "secondary_engine_range_percent": {
+        "name": "Secondary engine Percent"
+      },
+      "charging_power": {
+        "name": "Charging power"
+      },
+      "actual_charge_rate": {
+        "name": "Charging rate"
+      },
+      "tank_level": {
+        "name": "Tank level"
+      },
+      "state_of_charge": {
+        "name": "State of charge"
+      },
+      "remaining_charging_time": {
+        "name": "Remaining charge time"
+      },
+      "charging_complete_time": {
+        "name": "Charging Complete Time"
+      },
+      "target_state_of_charge": {
+        "name": "Target State of charge"
+      },
+      "external_power": {
+        "name": "External Power"
+      },
+      "plug_led_color": {
+        "name": "Plug LED Color"
+      },
+      "doors_trunk_status": {
+        "name": "Doors/trunk state"
+      },
+      "climatisation_state": {
+        "name": "Climatisation state"
+      },
+      "outdoor_temperature": {
+        "name": "Outdoor Temperature"
+      },
+      "park_time": {
+        "name": "Park Time"
+      },
+      "position_last_updated": {
+        "name": "Position Last Updated"
+      },
+      "remaining_climatisation_time": {
+        "name": "Remaining Climatisation Time"
+      },
+      "preheater_duration": {
+        "name": "Preheater runtime"
+      },
+      "preheater_remaining": {
+        "name": "Preheater remaining"
+      },
+      "active_charging_profile_target_soc": {
+        "name": "Active Charging Profile Target SoC"
+      },
+      "active_charging_profile_name": {
+        "name": "Active Charging Profile"
+      },
+      "active_charging_profile_min_soc": {
+        "name": "Active Charging Profile Min SoC"
+      },
+      "preferred_charging_time_start": {
+        "name": "Preferred Charging Window Start"
+      },
+      "preferred_charging_time_end": {
+        "name": "Preferred Charging Window End"
+      },
+      "charging_timer_enabled_count": {
+        "name": "Charging Timers Enabled"
+      },
+      "api_requests_remaining": {
+        "name": "API requests remaining"
+      },
+      "last_command": {
+        "name": "Last command",
+        "state": {
+          "success": "Confirmed",
+          "unconfirmed": "Sent, not confirmed",
+          "rejected": "Rejected by the vehicle",
+          "no_response": "No answer",
+          "refused": "Refused by Audi",
+          "rate_limited": "Too many requests",
+          "error": "Error"
+        }
+      }
+    },
+    "switch": {
+      "preheater_active": {
+        "name": "Preheater"
+      },
+      "climatisation_window_heating": {
+        "name": "Window heating with climatisation"
+      },
+      "climatisation_at_unlock": {
+        "name": "Climatisation at unlock"
+      },
+      "climatisation_zone_front_left": {
+        "name": "Climatisation zone front left"
+      },
+      "climatisation_zone_front_right": {
+        "name": "Climatisation zone front right"
+      },
+      "climatisation_zone_rear_left": {
+        "name": "Climatisation zone rear left"
+      },
+      "climatisation_zone_rear_right": {
+        "name": "Climatisation zone rear right"
+      },
+      "window_heating_active": {
+        "name": "Window heating"
+      },
+      "scheduled_preheat": {
+        "name": "Scheduled preheating"
+      }
+    },
+    "time": {
+      "preheat_departure": {
+        "name": "Departure time"
+      }
+    }
+  },
+  "issues": {
+    "polling_failed": {
+      "title": "Audi Connect is not getting data",
+      "description": "The last {count} updates brought nothing from Audi ({error}). The values shown may be out of date. This usually clears on its own. If it lasts, open the integration and sign in again."
     }
   }
 }

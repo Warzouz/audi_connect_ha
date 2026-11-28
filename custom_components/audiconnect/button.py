@@ -109,6 +109,7 @@ class AudiButton(AudiEntity, ButtonEntity):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
+        self._attr_translation_key = description.key
         self._attr_unique_id = f"{vehicle.vin.lower()}_button_{description.key}"
 
     async def async_press(self) -> None:

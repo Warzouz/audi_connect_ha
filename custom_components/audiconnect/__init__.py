@@ -50,6 +50,7 @@ from .const import (
     uses_auth0,
 )
 from .coordinator import AudiDataUpdateCoordinator
+from .preheat import PreheatManager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -120,6 +121,7 @@ class AudiRuntimeData:
 
     account: AudiAccount
     coordinator: AudiDataUpdateCoordinator
+    preheat: PreheatManager | None = None
     options_snapshot: dict[str, Any] = field(default_factory=dict)
     data_snapshot: dict[str, Any] = field(default_factory=dict)
 
@@ -419,6 +421,12 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
     if config_entry.options.get(CONF_SCAN_INITIAL, True):
         await coordinator.async_config_entry_first_refresh()
+
+    # Scheduled preheating is kept here, not in the car: see preheat.py.
+    preheat = PreheatManager(hass, config_entry.entry_id, account)
+    await preheat.async_load()
+    config_entry.runtime_data.preheat = preheat
+    config_entry.async_on_unload(preheat.async_stop)
 
     _async_cleanup_orphaned_devices(hass, config_entry)
     _async_register_services(hass)

@@ -144,6 +144,7 @@ class AudiNumber(AudiChargeTargetEntity):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
+        self._attr_translation_key = description.key
         self._attr_unique_id = entity_unique_id(vehicle, "number", description.key)
 
     @property
