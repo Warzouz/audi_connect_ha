@@ -1471,11 +1471,16 @@ class AudiService:
             # )
 
     async def set_window_heating(self, vin: str, start: bool):
-        # API level 1: Cariad BFF route, no body. The legacy fs-car route below
-        # answers 401 on accounts whose commands go through the BFF.
+        # API level 1: Cariad BFF route. The legacy fs-car route below answers
+        # 401 on accounts whose commands go through the BFF.
+        #
+        # The body is an empty JSON object, as WeConnect-python sends it. With
+        # no body at all the gateway answered 502 every time on a live A3
+        # Sportback TFSI e (8Y), 2026-11-28, four attempts out of four.
         if self._api_level == 1:
             headers = {
-                "Authorization": "Bearer " + self._bearer_token_json["access_token"]
+                "Authorization": "Bearer " + self._bearer_token_json["access_token"],
+                "Content-Type": "application/json",
             }
             res = await self._api.request(
                 "POST",
@@ -1483,7 +1488,7 @@ class AudiService:
                     vin, "windowheating/{action}", action="start" if start else "stop"
                 ),
                 headers=headers,
-                data=None,
+                data="{}",
             )
             request_id = get_attr(res, "data.requestID")
             if request_id is not None:

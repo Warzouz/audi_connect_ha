@@ -7,9 +7,12 @@ climatisation, which already had a level 1 branch, worked.
 
 Contract (path, method, body) follows WeConnect-python, which drives the same
 BFF: POST .../vehicles/{vin}/access/lock|unlock with the S-PIN in the body, and
-POST .../vehicles/{vin}/windowheating/start|stop with no body. Lock was checked
-on a live A3 Sportback TFSI e (8Y) on 2026-11-28: accepted, confirmed through
-pendingrequests, no error. Unlock and window heating were not run on a car.
+POST .../vehicles/{vin}/windowheating/start|stop with an empty JSON object as
+body. Lock was checked on a live A3 Sportback TFSI e (8Y) on 2026-11-28:
+accepted, confirmed through pendingrequests, no error. Window heating was first
+sent with no body at all and the gateway answered 502 four times out of four on
+the same car; the empty object has not been run on a car yet. Unlock was not
+run on a car.
 """
 
 from __future__ import annotations
@@ -121,7 +124,8 @@ def test_level_0_still_takes_the_legacy_route():
 
 
 @pytest.mark.parametrize(("start", "action"), [(True, "start"), (False, "stop")])
-def test_window_heating_level_1_posts_to_the_bff_with_no_body(start, action):
+def test_window_heating_level_1_posts_an_empty_json_object(start, action):
+    """No body at all is answered 502 by the gateway."""
     svc = service()
     asyncio.run(svc.set_window_heating(VIN, start))
     assert len(svc._api.calls) == 1
@@ -131,8 +135,9 @@ def test_window_heating_level_1_posts_to_the_bff_with_no_body(start, action):
         "https://emea.bff.cariad.digital/vehicle/v1/vehicles/"
         f"{VIN}/windowheating/{action}"
     )
-    assert call["data"] is None
+    assert json.loads(call["data"]) == {}
     assert call["headers"]["Authorization"] == "Bearer x"
+    assert call["headers"]["Content-Type"] == "application/json"
 
 
 def test_window_heating_uses_the_north_american_host_for_us_accounts():
