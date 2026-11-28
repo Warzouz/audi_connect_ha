@@ -700,6 +700,35 @@ class AudiService:
         return self.__build_url(base_url, path_and_query, **path_and_query_kwargs)
 
     async def set_vehicle_lock(self, vin: str, lock: bool):
+        # API level 1 goes through the Cariad BFF. The legacy rlu_v1 route below
+        # answers 401 on such accounts, which left the lock entity inert while
+        # climatisation (which already had a level 1 branch) worked. Same shape
+        # as start_engine: the S-PIN travels in the body, and the request id is
+        # confirmed through pendingrequests.
+        if self._api_level == 1:
+            if not self._spin:
+                raise Exception("S-PIN is required to lock or unlock the vehicle")
+            headers = {
+                "Accept": "application/json",
+                "Accept-charset": "utf-8",
+                "Authorization": "Bearer " + self._bearer_token_json["access_token"],
+                "User-Agent": AudiAPI.HDR_USER_AGENT,
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept-encoding": "gzip",
+            }
+            res = await self._api.request(
+                "POST",
+                self.__get_cariad_url_for_vin(
+                    vin, "access/{action}", action="lock" if lock else "unlock"
+                ),
+                headers=headers,
+                data=json.dumps({"spin": self._spin}),
+            )
+            request_id = get_attr(res, "data.requestID")
+            if request_id is not None:
+                await self.check_bff_request_succeeded(vin, request_id)
+            return
+
         security_token = await self._get_security_token(
             vin, "rlu_v1/operations/" + ("LOCK" if lock else "UNLOCK")
         )
@@ -1351,6 +1380,22 @@ class AudiService:
             # )
 
     async def set_window_heating(self, vin: str, start: bool):
+        # API level 1: Cariad BFF route, no body. The legacy fs-car route below
+        # answers 401 on accounts whose commands go through the BFF.
+        if self._api_level == 1:
+            headers = {
+                "Authorization": "Bearer " + self._bearer_token_json["access_token"]
+            }
+            await self._api.request(
+                "POST",
+                self.__get_cariad_url_for_vin(
+                    vin, "windowheating/{action}", action="start" if start else "stop"
+                ),
+                headers=headers,
+                data=None,
+            )
+            return
+
         data = '<?xml version="1.0" encoding= "UTF-8" ?><action><type>{action}</type></action>'.format(
             action="startWindowHeating" if start else "stopWindowHeating"
         )

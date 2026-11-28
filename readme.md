@@ -5,6 +5,15 @@
 [![Code Style][blackbadge]][black]
 [![hacs][hacsbadge]](hacs)
 
+## This fork
+
+Personal fork of [audiconnect/audi_connect_ha](https://github.com/audiconnect/audi_connect_ha) (MIT), kept as close to upstream as possible. It adds what was missing to drive an A3 Sportback TFSI e (8Y) on **API level 1**:
+
+- **Lock / unlock** through the Cariad BFF (`access/lock`, `access/unlock`, S-PIN required). Upstream only has the legacy route, which answers 401 on this account.
+- **Window heating** through the Cariad BFF (`windowheating/start`, `windowheating/stop`).
+
+Lock was verified on the car; unlock and window heating are covered by tests only. Set the API level to 1 in the integration's *Reconfigure* dialog, otherwise climatisation, lock and window heating all go to the legacy servers.
+
 ## Notices
 
 > [!Important]
