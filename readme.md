@@ -5,18 +5,44 @@
 [![Code Style][blackbadge]][black]
 [![hacs][hacsbadge]](hacs)
 
-## This fork
+## An independent module
 
-Personal fork of [audiconnect/audi_connect_ha](https://github.com/audiconnect/audi_connect_ha) (MIT), kept as close to upstream as possible. It adds what was missing to drive an A3 Sportback TFSI e (8Y) on **API level 1**:
+This repository started as a fork of [audiconnect/audi_connect_ha](https://github.com/audiconnect/audi_connect_ha) (MIT) and is now developed on its own, for an A3 Sportback TFSI e (8Y) signed in through myAudi (Auth0, **API level 1**). It keeps the `audiconnect` domain, so an existing installation keeps its entities and history. The original authors are credited below and the licence is unchanged.
 
-- **Lock / unlock** through the Cariad BFF (`access/lock`, `access/unlock`, S-PIN required). Upstream only has the legacy route, which answers 401 on this account.
-- **Window heating** through the Cariad BFF (`windowheating/start`, `windowheating/stop`).
+### What it does that the original does not
 
-- **Auth0 logins always use API level 1.** Their token is only valid on the Cariad BFF, so with the setup form's default (level 0) every command came back 401.
-- **The legacy `start_climatisation` action works again** on API level 1, with the settings stored in the car.
-- **Stopping climatisation and window heating are confirmed against the car**, so a rejected command is reported instead of passing as a success.
+**Commands you can rely on**
 
-Climatisation start/stop and lock were verified on the car; unlock and window heating are covered by tests only.
+- One command reaches the car at a time. Two sent together used to end with one of them timing out.
+- A command the car did not answer is sent once more. Unlock and engine start never are: they may still arrive, and a second one is not this integration's call.
+- A **Last command** sensor says how the last command ended: confirmed, sent but not confirmed, rejected by the vehicle, no answer, refused by Audi, too many requests. Buttons, switches and services fail with that reason instead of succeeding silently.
+- Lock, unlock and window heating through the Cariad BFF, climatisation stop confirmed against the car.
+
+**What the car reports and was not read**
+
+- **Window heating** switch that shows whether the glass is being heated now, per window, instead of the stored setting that stays on for days.
+- **Warning lights** (with their text), **12 V battery low**, **Vehicle online** and **Remote access limited**: the reason a command will get no answer, known before it is sent.
+- **Battery temperature** of the high-voltage battery.
+- **Trip statistics** (last trip, long term, since refuelling) for Auth0 accounts, read from the Cariad BFF. The original switches them off for these accounts.
+
+**Scheduled preheating**
+
+A departure time, a repetition (once, Monday to Friday, every day) and a switch. Climatisation starts 15 minutes before, with the settings stored in the car. The schedule is kept by Home Assistant, not written to the car: no route to write the car's own departure timers is known, and guessing at one against a real vehicle is not how to find out. Home Assistant has to be running at that time.
+
+**Polling that follows the car**
+
+- Every 5 minutes while the car charges, climatises or drives, every 60 minutes overnight while it is parked, the configured interval otherwise. Can be switched off in the options.
+- A failed poll no longer forces a new sign-in. Only a rejected session does.
+- An **Audi connection** sensor stays available when everything else goes stale, with the time of the last good poll and the last error, and a repair is raised after three failed polls in a row.
+- A **diagnostics download** with what the car actually reported, without the VIN, the account, the tokens, the S-PIN or any position.
+
+**Names**
+
+Entity names are translated. French is complete.
+
+### Verified on the car
+
+Lock, climatisation start and stop. Unlock, window heating, scheduled preheating and trip statistics are covered by tests and still have to be confirmed on a vehicle.
 
 ## Notices
 

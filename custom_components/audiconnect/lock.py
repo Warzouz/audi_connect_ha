@@ -7,11 +7,15 @@ from typing import Any
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AudiRuntimeData
-from .audi_entity import AudiEntity, entity_unique_id, should_create_entity
+from .audi_entity import (
+    AudiEntity,
+    command_failed,
+    entity_unique_id,
+    should_create_entity,
+)
 from .coordinator import AudiDataUpdateCoordinator
 
 # Lock uses attr_key="lock" which maps to the lock_supported property on the
@@ -55,7 +59,7 @@ async def async_setup_entry(
 class AudiLock(AudiEntity, LockEntity):
     """Representation of an Audi lock."""
 
-    _attr_name = "Door lock"
+    _attr_translation_key = "door_lock"
 
     def __init__(
         self,
@@ -85,17 +89,13 @@ class AudiLock(AudiEntity, LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         connection = self.coordinator.account.connection
         if not await connection.set_vehicle_lock(self._vehicle.vin, True):
-            raise HomeAssistantError(
-                "Failed to lock the vehicle; see the log for details"
-            )
+            raise command_failed(connection, self._vehicle.vin, "lock the vehicle")
         await self.coordinator.async_request_refresh()
 
     async def async_unlock(self, **kwargs: Any) -> None:
         connection = self.coordinator.account.connection
         if not await connection.set_vehicle_lock(self._vehicle.vin, False):
-            raise HomeAssistantError(
-                "Failed to unlock the vehicle; see the log for details"
-            )
+            raise command_failed(connection, self._vehicle.vin, "unlock the vehicle")
         await self.coordinator.async_request_refresh()
 
 

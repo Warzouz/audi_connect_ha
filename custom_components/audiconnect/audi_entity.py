@@ -3,12 +3,14 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import AudiDataUpdateCoordinator
+from .util import describe_command_failure
 
 
 def entity_unique_id(vehicle: Any, platform: str, key: str) -> str:
@@ -115,6 +117,18 @@ def should_create_entity(
     return registry.async_get_entity_id(platform, DOMAIN, unique_id) is not None
 
 
+def command_failed(connection: Any, vin: str, what: str) -> HomeAssistantError:
+    """The error to raise when a command did not go through.
+
+    Says why where the connection knows: "the vehicle did not answer after 2
+    attempts" is something the person who pressed the button can act on, and
+    "see the log" is not.
+    """
+    return HomeAssistantError(
+        f"Failed to {what}: {describe_command_failure(connection, vin)}"
+    )
+
+
 class AudiEntity(CoordinatorEntity[AudiDataUpdateCoordinator]):
     """Base class for all Audi entities."""
 
@@ -168,6 +182,7 @@ class AudiEntity(CoordinatorEntity[AudiDataUpdateCoordinator]):
 
 __all__ = [
     "AudiEntity",
+    "command_failed",
     "entity_unique_id",
     "is_entity_supported",
     "should_create_entity",

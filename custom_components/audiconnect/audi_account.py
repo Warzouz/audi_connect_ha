@@ -17,6 +17,7 @@ from .audi_connect_account import (
     AudiConnectObserver,
 )
 from .audi_models import VehicleData
+from .util import describe_command_failure
 from .const import (
     CONF_ACTION,
     CONF_API_LEVEL,
@@ -229,13 +230,23 @@ class AudiAccount(AudiConnectObserver):
         action = service.data.get(CONF_ACTION).lower()
 
         if action == "lock":
-            await self.connection.set_vehicle_lock(vin, True)
+            self._raise_unless(
+                await self.connection.set_vehicle_lock(vin, True), vin, action
+            )
         elif action == "unlock":
-            await self.connection.set_vehicle_lock(vin, False)
+            self._raise_unless(
+                await self.connection.set_vehicle_lock(vin, False), vin, action
+            )
         elif action == "start_climatisation":
-            await self.connection.set_vehicle_climatisation(vin, True)
+            self._raise_unless(
+                await self.connection.set_vehicle_climatisation(vin, True), vin, action
+            )
         elif action == "stop_climatisation":
-            await self.connection.set_vehicle_climatisation(vin, False)
+            self._raise_unless(
+                await self.connection.set_vehicle_climatisation(vin, False),
+                vin,
+                action,
+            )
         elif action == "start_charger":
             await self._charger_action(vin, action, True, False)
         elif action == "start_timed_charger":
@@ -247,15 +258,42 @@ class AudiAccount(AudiConnectObserver):
                 'The "Start Preheater (Legacy)" action is deprecated and will be removed in a future release. '
                 'Please use the "Start Auxiliary Heating" service instead.'
             )
-            await self.connection.set_vehicle_pre_heater(vin, True)
+            self._raise_unless(
+                await self.connection.set_vehicle_pre_heater(vin, True), vin, action
+            )
         elif action == "stop_preheater":
-            await self.connection.set_vehicle_pre_heater(vin, False)
+            self._raise_unless(
+                await self.connection.set_vehicle_pre_heater(vin, False), vin, action
+            )
         elif action == "start_window_heating":
-            await self.connection.set_vehicle_window_heating(vin, True)
+            self._raise_unless(
+                await self.connection.set_vehicle_window_heating(vin, True),
+                vin,
+                action,
+            )
         elif action == "stop_window_heating":
-            await self.connection.set_vehicle_window_heating(vin, False)
+            self._raise_unless(
+                await self.connection.set_vehicle_window_heating(vin, False),
+                vin,
+                action,
+            )
         else:
             _LOGGER.error("Unknown vehicle action requested: %s", action)
+
+    def _raise_unless(self, succeeded: Any, vin: str, action: str) -> None:
+        """Fail the service call when the command did not go through.
+
+        These used to return whatever happened, so an automation or a dashboard
+        button saw success for a car that never answered, and the only trace
+        was a line in the log. The call now fails with the reason, which is
+        what lets an automation notify or try something else.
+        """
+        if succeeded:
+            return
+        raise HomeAssistantError(
+            f"Audi Connect could not {action.replace('_', ' ')}: "
+            f"{describe_command_failure(self.connection, vin)}"
+        )
 
     async def _charger_action(
         self, vin: str, action: str, start: bool, timer: bool
@@ -278,7 +316,7 @@ class AudiAccount(AudiConnectObserver):
         # Pass the fields through as supplied, without substituting defaults, so
         # the service layer can tell "the caller wants everything left alone"
         # apart from "the caller explicitly asked for all of it off".
-        await self.connection.start_climate_control(
+        succeeded = await self.connection.start_climate_control(
             vin.lower(),
             service.data.get(CONF_CLIMATE_TEMP_F),
             service.data.get(CONF_CLIMATE_TEMP_C),
@@ -290,13 +328,18 @@ class AudiAccount(AudiConnectObserver):
             service.data.get(CONF_CLIMATE_AT_UNLOCK),
             service.data.get(CONF_CLIMATE_MODE),
         )
+        self._raise_unless(succeeded, vin, "start_climatisation")
 
     async def start_auxiliary_heating(self, vin: str, service: ServiceCall) -> None:
         """Start auxiliary heating for a vehicle by VIN."""
-        await self.connection.set_vehicle_pre_heater(
-            vin=vin.lower(),
-            activate=True,
-            duration=service.data.get(CONF_DURATION),
+        self._raise_unless(
+            await self.connection.set_vehicle_pre_heater(
+                vin=vin.lower(),
+                activate=True,
+                duration=service.data.get(CONF_DURATION),
+            ),
+            vin,
+            "start_preheater",
         )
 
     async def set_location_charge_target(self, vin: str, service: ServiceCall) -> None:
@@ -328,11 +371,15 @@ class AudiAccount(AudiConnectObserver):
 
     async def start_engine(self, vin: str) -> None:
         """Start engine for a vehicle by VIN."""
-        await self.connection.start_engine(vin.lower())
+        self._raise_unless(
+            await self.connection.start_engine(vin.lower()), vin, "start_engine"
+        )
 
     async def stop_engine(self, vin: str) -> None:
         """Stop engine for a vehicle by VIN."""
-        await self.connection.stop_engine(vin.lower())
+        self._raise_unless(
+            await self.connection.stop_engine(vin.lower()), vin, "stop_engine"
+        )
 
     async def handle_notification(self, vin: str, action: str) -> None:
         if self.config_entry.options.get(CONF_REFRESH_AFTER_ACTION, False):

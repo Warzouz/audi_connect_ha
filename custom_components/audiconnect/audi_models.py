@@ -63,11 +63,18 @@ class VehicleDataResponse:
     def all_jobs_errored(self) -> bool:
         """True when the payload had error objects and nothing usable came out of
         it, so a transient CARIAD outage, not a car that's missing features (#793)."""
-        return self.error_count > 0 and not self.data_fields and not self.states
+        # An empty warning-light list does not count as something usable: that
+        # job answers with an empty value on its own, outage or not.
+        usable_states = [
+            s for s in self.states if s["name"] != "warningLights" or s["value"]
+        ]
+        return self.error_count > 0 and not self.data_fields and not usable_states
 
     def __init__(self, data: dict[str, Any]) -> None:
         self.data_fields: list[Field] = []
         self.states: list[dict[str, Any]] = []
+        # As received. Only the diagnostics download reads it, after redaction.
+        self.raw: Any = data
         # #793: count the error objects up front, so an all-error outage (200 but
         # every job errored) can be told apart from a car that lacks a feature.
         self.error_count: int = _count_error_objects(data)
@@ -365,6 +372,148 @@ class VehicleDataResponse:
         self._parseChargingProfiles(data)
         self._parseChargingTimers(data)
         self._parseUserCapabilities(data)
+        self._parseWindowHeating(data)
+        self._parseWarningLights(data)
+        self._parseReadiness(data)
+        self._parseBatteryHealth(data)
+
+    def _appendReported(self, name: str, value: Any, ts: Any) -> None:
+        """Append a value the car reported, falsy ones included.
+
+        _appendState drops False, 0 and an empty list, and requires a timestamp.
+        For the states below those are the answers that matter most: "no warning
+        light" and "window heating off" have to overwrite an older "on", because
+        the vehicle keeps every state until a later poll replaces it.
+        """
+        if value is None:
+            return
+        self.states.append({"name": name, "value": value, "measure_time": ts})
+
+    def _parseWindowHeating(self, data: dict[str, Any]) -> None:
+        """Whether the window heating is running, as opposed to whether it is
+        set to come on with climatisation (climatisationSettings, above).
+
+        The two were easy to confuse: the only window-heating value the
+        integration exposed was the stored setting, so a car with the setting
+        on looked like a car defrosting for hours.
+
+        The car answers per window, with "invalid" when it has nothing to say
+        (a Q8 e-tron at rest reports both as invalid). That is kept as its own
+        answer rather than dropped, so a stale "on" cannot outlive it.
+        """
+        value = self._getFromJson(
+            data, ["climatisation", "windowHeatingStatus", "value"]
+        )
+        if not isinstance(value, dict):
+            return
+        entries = value.get("windowHeatingStatus")
+        if not isinstance(entries, list):
+            return
+        ts = value.get("carCapturedTimestamp")
+
+        by_location: dict[str, str] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            location = entry.get("windowLocation")
+            state = entry.get("windowHeatingState")
+            if isinstance(location, str) and isinstance(state, str):
+                by_location[location] = state
+
+        if not by_location:
+            return
+        states = set(by_location.values())
+        if "on" in states:
+            overall = "on"
+        elif "off" in states:
+            overall = "off"
+        else:
+            overall = "invalid"
+        self._appendReported("windowHeatingState", overall, ts)
+        self._appendReported("windowHeatingByLocation", by_location, ts)
+
+    def _parseWarningLights(self, data: dict[str, Any]) -> None:
+        """The warning lights lit on the dashboard.
+
+        Fetched on every poll (vehicleHealthWarnings) and never read. A car with
+        nothing lit answers with an empty value, which is recorded as an empty
+        list: "no warnings" is an answer, and it is the one that has to replace
+        a list from an earlier poll once the fault is gone.
+        """
+        value = self._getFromJson(
+            data, ["vehicleHealthWarnings", "warningLights", "value"]
+        )
+        if not isinstance(value, dict):
+            return
+        lights = value.get("warningLights")
+        summary = []
+        if isinstance(lights, list):
+            for light in lights:
+                if not isinstance(light, dict):
+                    continue
+                entry = {
+                    "text": light.get("text"),
+                    "category": light.get("category"),
+                    "priority": light.get("priority"),
+                    "icon": light.get("iconName"),
+                    "color": light.get("iconColor"),
+                    "id": light.get("messageId"),
+                }
+                summary.append({k: v for k, v in entry.items() if v is not None})
+        self._appendReported(
+            "warningLights", summary, value.get("carCapturedTimestamp")
+        )
+
+    def _parseReadiness(self, data: dict[str, Any]) -> None:
+        """Whether the car can be reached at all, and why not when it cannot.
+
+        A car that is offline, or that has used up the power it allows itself
+        for remote requests in a day, accepts a command and then never acts on
+        it. That looks exactly like a flaky integration from the outside, and
+        the car says which it is on every poll.
+        """
+        value = self._getFromJson(data, ["readiness", "readinessStatus", "value"])
+        if not isinstance(value, dict):
+            return
+        connection = value.get("connectionState")
+        if isinstance(connection, dict):
+            for name, key in (
+                ("connectionOnline", "isOnline"),
+                ("connectionActive", "isActive"),
+                ("batteryPowerLevel", "batteryPowerLevel"),
+                ("dailyPowerBudgetAvailable", "dailyPowerBudgetAvailable"),
+            ):
+                self._appendReported(name, connection.get(key), None)
+        warning = value.get("connectionWarning")
+        if isinstance(warning, dict):
+            for name, key in (
+                ("insufficientBatteryLevelWarning", "insufficientBatteryLevelWarning"),
+                ("dailyPowerBudgetWarning", "dailyPowerBudgetWarning"),
+            ):
+                self._appendReported(name, warning.get(key), None)
+
+    def _parseBatteryHealth(self, data: dict[str, Any]) -> None:
+        """12 V battery support and high-voltage battery temperature."""
+        support = self._getFromJson(data, ["lvBattery", "lvBatteryStatus", "value"])
+        if isinstance(support, dict):
+            self._appendReported(
+                "lvBatterySupport",
+                support.get("batterySupport"),
+                support.get("carCapturedTimestamp"),
+            )
+
+        temperature = self._getFromJson(
+            data, ["measurements", "temperatureBatteryStatus", "value"]
+        )
+        if isinstance(temperature, dict):
+            ts = temperature.get("carCapturedTimestamp")
+            for name, key in (
+                ("hvBatteryTemperatureMin", "temperatureHvBatteryMin_K"),
+                ("hvBatteryTemperatureMax", "temperatureHvBatteryMax_K"),
+            ):
+                kelvin = temperature.get(key)
+                if isinstance(kelvin, (int, float)) and not isinstance(kelvin, bool):
+                    self._appendReported(name, round(kelvin - 273.15, 1), ts)
 
     def _appendState(self, name: str, value: Any, ts: Any) -> None:
         """Append a derived state. Used by the charging-profile and timer parsers,

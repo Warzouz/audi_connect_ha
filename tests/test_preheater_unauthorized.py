@@ -135,7 +135,10 @@ def test_auth0_vehicle_skips_only_legacy_duplicate_polls():
     assert v.support_climater is False
     assert v.support_preheater is False
     assert v.support_charger is False
-    assert v.support_trip_data is False
+    # Trip statistics are not a legacy duplicate: the BFF has its own route for
+    # them, which is the only one an Auth0 token is accepted on.
+    assert v.support_trip_data is True
+    assert v._trips_via_bff is True
 
 
 @pytest.mark.parametrize(

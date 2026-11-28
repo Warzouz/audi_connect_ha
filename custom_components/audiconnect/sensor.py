@@ -27,6 +27,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AudiRuntimeData
+from .audi_connect_account import COMMAND_STATUSES
 from .audi_entity import AudiEntity, entity_unique_id, should_create_entity
 from .coordinator import AudiDataUpdateCoordinator
 from .util import parse_datetime
@@ -60,7 +61,7 @@ def _trip_data_attrs(vehicle: Any, attr_key: str) -> dict[str, Any]:
     td = getattr(vehicle, attr_key, None)
     if not td or not isinstance(td, dict):
         return {}
-    return {
+    attrs = {
         "averageElectricEngineConsumption": td.get("averageElectricEngineConsumption"),
         "averageFuelConsumption": td.get("averageFuelConsumption"),
         "averageSpeed": td.get("averageSpeed"),
@@ -71,6 +72,12 @@ def _trip_data_attrs(vehicle: Any, attr_key: str) -> dict[str, Any]:
         "tripID": td.get("tripID"),
         "zeroEmissionDistance": td.get("zeroEmissionDistance"),
     }
+    # Only the BFF reports these two; left out rather than shown as empty on
+    # the cars that never have them.
+    for key in ("averageAuxConsumption", "averageRecuperation"):
+        if td.get(key) is not None:
+            attrs[key] = td.get(key)
+    return attrs
 
 
 def _active_profile_attrs(vehicle: Any) -> dict[str, Any]:
@@ -141,6 +148,26 @@ SENSOR_DESCRIPTIONS: tuple[AudiSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP,
         value_fn=lambda v: _trip_data_value(v, "longterm_reset"),
         extra_attrs_fn=lambda v: _trip_data_attrs(v, "longterm_reset"),
+    ),
+    AudiSensorEntityDescription(
+        key="cyclic_current",
+        attr_key="cyclic_current",
+        name="Cyclic Trip Data",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda v: _trip_data_value(v, "cyclic_current"),
+        extra_attrs_fn=lambda v: _trip_data_attrs(v, "cyclic_current"),
+    ),
+    AudiSensorEntityDescription(
+        key="hv_battery_temperature",
+        attr_key="hv_battery_temperature",
+        name="Battery temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        extra_attrs_fn=lambda v: {
+            "minimum": getattr(v, "hv_battery_temperature_min", None)
+        },
     ),
     AudiSensorEntityDescription(
         key="model",
@@ -505,6 +532,8 @@ async def async_setup_entry(
                     AudiSensor(runtime_data.coordinator, description, vehicle)
                 )
 
+        entities.append(AudiLastCommandSensor(runtime_data.coordinator, vehicle))
+
     # Add account-level API rate limit sensor, attached to the first vehicle.
     if runtime_data.account.config_vehicles:
         first_vehicle = runtime_data.account.config_vehicles[0].vehicle
@@ -532,6 +561,7 @@ class AudiSensor(AudiEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
+        self._attr_translation_key = description.key
         self._attr_unique_id = entity_unique_id(vehicle, "sensor", description.key)
 
     @property
@@ -555,10 +585,75 @@ class AudiSensor(AudiEntity, SensorEntity):
         return None
 
 
+class AudiLastCommandSensor(AudiEntity, RestoreSensor):
+    """How the last command sent to the car ended.
+
+    A command the car never acted on used to leave one line in the log. This
+    is where it shows: success, accepted but unconfirmed, refused by the car,
+    no answer, refused by Audi, or rate limited, with which command it was,
+    how many tries it took and what was answered.
+
+    It stays available through a polling outage, because a failed command is
+    most interesting exactly then, and keeps its value across a restart.
+    """
+
+    _attr_translation_key = "last_command"
+    _attr_icon = "mdi:remote"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(COMMAND_STATUSES)
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(
+        self,
+        coordinator: AudiDataUpdateCoordinator,
+        vehicle: Any,
+    ) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = entity_unique_id(vehicle, "sensor", "last_command")
+        self._restored_value: str | None = None
+        self._restored_attrs: dict[str, Any] = {}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if getattr(self._vehicle, "last_command", None) is not None:
+            return
+        if (last_state := await self.async_get_last_state()) is None:
+            return
+        if last_state.state in COMMAND_STATUSES:
+            self._restored_value = last_state.state
+            self._restored_attrs = {
+                key: last_state.attributes[key]
+                for key in ("action", "attempts", "time", "message")
+                if key in last_state.attributes
+            }
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> str | None:
+        value = getattr(self._vehicle, "last_command", None)
+        return value if value is not None else self._restored_value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        details = getattr(self._vehicle, "last_command_details", None)
+        if not details:
+            return dict(self._restored_attrs)
+        when = details.get("time")
+        return {
+            "action": details.get("action"),
+            "attempts": details.get("attempts"),
+            "time": when.isoformat() if hasattr(when, "isoformat") else when,
+            "message": details.get("message"),
+        }
+
+
 class AudiApiRateLimitSensor(AudiEntity, RestoreSensor):
     """Account-level sensor exposing the Vcf-Remaining-Calls API rate limit."""
 
-    _attr_name = "API requests remaining"
+    _attr_translation_key = "api_requests_remaining"
     _attr_icon = "mdi:api"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -627,4 +722,9 @@ class AudiApiRateLimitSensor(AudiEntity, RestoreSensor):
         return attrs
 
 
-__all__ = ["AudiApiRateLimitSensor", "AudiSensor", "async_setup_entry"]
+__all__ = [
+    "AudiApiRateLimitSensor",
+    "AudiLastCommandSensor",
+    "AudiSensor",
+    "async_setup_entry",
+]

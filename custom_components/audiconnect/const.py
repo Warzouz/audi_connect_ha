@@ -27,11 +27,13 @@ CONF_DURATION = "duration"
 CONF_CHARGE_MODE = "charge_mode"
 CONF_PROFILE_ID = "profile_id"
 CONF_TARGET_SOC = "target_soc"
+CONF_ADAPTIVE_POLLING = "adaptive_polling"
 
 MIN_UPDATE_INTERVAL = 15
 DEFAULT_UPDATE_INTERVAL = 15
 UPDATE_SLEEP = 5
 DEFAULT_API_LEVEL = 0
+DEFAULT_ADAPTIVE_POLLING = True
 
 CONF_SPIN = "spin"
 CONF_REGION = "region"
@@ -87,6 +89,7 @@ PLATFORMS: list[Platform] = [
     Platform.NUMBER,
     Platform.SELECT,
     Platform.SWITCH,
+    Platform.TIME,
 ]
 
 __all__ = [
@@ -95,6 +98,7 @@ __all__ = [
     "AUTH0_REDIRECT_URI",
     "AUTH0_REGIONS",
     "CONF_ACTION",
+    "CONF_ADAPTIVE_POLLING",
     "CONF_API_LEVEL",
     "CONF_CARNAME",
     "CONF_CLIMATE_AT_UNLOCK",
@@ -122,6 +126,7 @@ __all__ = [
     "CONF_UPDATE_SLEEP",
     "CONF_USERNAME",
     "CONF_VIN",
+    "DEFAULT_ADAPTIVE_POLLING",
     "DEFAULT_API_LEVEL",
     "DEFAULT_UPDATE_INTERVAL",
     "DOMAIN",
