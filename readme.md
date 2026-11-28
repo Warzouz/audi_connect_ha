@@ -12,7 +12,11 @@ Personal fork of [audiconnect/audi_connect_ha](https://github.com/audiconnect/au
 - **Lock / unlock** through the Cariad BFF (`access/lock`, `access/unlock`, S-PIN required). Upstream only has the legacy route, which answers 401 on this account.
 - **Window heating** through the Cariad BFF (`windowheating/start`, `windowheating/stop`).
 
-Lock was verified on the car; unlock and window heating are covered by tests only. Set the API level to 1 in the integration's *Reconfigure* dialog, otherwise climatisation, lock and window heating all go to the legacy servers.
+- **Auth0 logins always use API level 1.** Their token is only valid on the Cariad BFF, so with the setup form's default (level 0) every command came back 401.
+- **The legacy `start_climatisation` action works again** on API level 1, with the settings stored in the car.
+- **Stopping climatisation and window heating are confirmed against the car**, so a rejected command is reported instead of passing as a success.
+
+Climatisation start/stop and lock were verified on the car; unlock and window heating are covered by tests only.
 
 ## Notices
 
