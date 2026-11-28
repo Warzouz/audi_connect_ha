@@ -700,6 +700,35 @@ class AudiService:
         return self.__build_url(base_url, path_and_query, **path_and_query_kwargs)
 
     async def set_vehicle_lock(self, vin: str, lock: bool):
+        # API level 1 goes through the Cariad BFF. The legacy rlu_v1 route below
+        # answers 401 on such accounts, which left the lock entity inert while
+        # climatisation (which already had a level 1 branch) worked. Same shape
+        # as start_engine: the S-PIN travels in the body, and the request id is
+        # confirmed through pendingrequests.
+        if self._api_level == 1:
+            if not self._spin:
+                raise Exception("S-PIN is required to lock or unlock the vehicle")
+            headers = {
+                "Accept": "application/json",
+                "Accept-charset": "utf-8",
+                "Authorization": "Bearer " + self._bearer_token_json["access_token"],
+                "User-Agent": AudiAPI.HDR_USER_AGENT,
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept-encoding": "gzip",
+            }
+            res = await self._api.request(
+                "POST",
+                self.__get_cariad_url_for_vin(
+                    vin, "access/{action}", action="lock" if lock else "unlock"
+                ),
+                headers=headers,
+                data=json.dumps({"spin": self._spin}),
+            )
+            request_id = get_attr(res, "data.requestID")
+            if request_id is not None:
+                await self.check_bff_request_succeeded(vin, request_id)
+            return
+
         security_token = await self._get_security_token(
             vin, "rlu_v1/operations/" + ("LOCK" if lock else "UNLOCK")
         )
@@ -1073,6 +1102,14 @@ class AudiService:
         country = self._country
 
         if start:
+            if api_level == 1:
+                # Level 1 has a working start, so the legacy action does not
+                # have to stay dead for scripts and cards written against it.
+                # The body is rebuilt from the settings the car holds: a start
+                # with no body is accepted by the gateway and then ignored by
+                # some cars (see test_climate_start_confirmation).
+                await self.start_climate_control(vin, resend_stored_settings=True)
+                return
             raise NotImplementedError(
                 "The 'Start Climatisation (Legacy)' service is deprecated and no longer functional. "
                 "Please use the 'Start Climate Control' service instead."
@@ -1134,6 +1171,15 @@ class AudiService:
                     data=data,
                 )
 
+                # Same reasoning as the start: the 200 is the gateway, not the
+                # car. A short confirmation, so a rejected stop is reported
+                # instead of leaving the car heating behind a "success".
+                request_id = get_attr(res, "data.requestID")
+                if request_id is not None:
+                    await self._confirm_vehicle_request(
+                        vin, "stop", request_id, noun="Climatisation"
+                    )
+
                 # checkUrl = "https://emea.bff.cariad.digital/vehicle/v1/vehicles/{vin}/pendingrequests".format(
                 #     vin=vin.upper(),
                 #     actionid=res["action"]["actionId"],
@@ -1159,6 +1205,8 @@ class AudiService:
         seat_rr: bool | None = None,
         climatisation_at_unlock: bool | None = None,
         climatisation_mode: str | None = None,
+        *,
+        resend_stored_settings: bool = False,
     ):
         api_level = self._api_level
         country = self._country
@@ -1277,7 +1325,7 @@ class AudiService:
             )
 
             data = None
-            if has_settings:
+            if has_settings or resend_stored_settings:
                 # Read-modify-write: the endpoint replaces the settings object,
                 # so anything not sent is cleared. Build from what the car
                 # currently holds and change only what the caller asked for.
@@ -1351,6 +1399,30 @@ class AudiService:
             # )
 
     async def set_window_heating(self, vin: str, start: bool):
+        # API level 1: Cariad BFF route, no body. The legacy fs-car route below
+        # answers 401 on accounts whose commands go through the BFF.
+        if self._api_level == 1:
+            headers = {
+                "Authorization": "Bearer " + self._bearer_token_json["access_token"]
+            }
+            res = await self._api.request(
+                "POST",
+                self.__get_cariad_url_for_vin(
+                    vin, "windowheating/{action}", action="start" if start else "stop"
+                ),
+                headers=headers,
+                data=None,
+            )
+            request_id = get_attr(res, "data.requestID")
+            if request_id is not None:
+                await self._confirm_vehicle_request(
+                    vin,
+                    "start" if start else "stop",
+                    request_id,
+                    noun="Window heating",
+                )
+            return
+
         data = '<?xml version="1.0" encoding= "UTF-8" ?><action><type>{action}</type></action>'.format(
             action="startWindowHeating" if start else "stopWindowHeating"
         )
@@ -1606,6 +1678,20 @@ class AudiService:
 
     def _set_auth0_session(self, result: dict[str, Any]) -> None:
         self._uses_auth0 = True
+        # An Auth0 token is only valid on the Cariad BFF. The legacy hosts that
+        # API level 0 sends commands to (fs-car, rlu_v1) answer it with 401, so
+        # on such an account level 0 can never work: polling already ignores it
+        # (see the support_* flags in AudiConnectVehicle) and commands have to
+        # follow. Level 0 is the default in the setup form, which made every
+        # command of a freshly added Auth0 account fail until the user found
+        # the setting.
+        if self._api_level != 1:
+            _LOGGER.info(
+                "Auth0 session: using API level 1 for commands instead of the "
+                "configured level %s, which this login cannot use.",
+                self._api_level,
+            )
+            self._api_level = 1
         self._bearer_token_json = result
         self.audiToken = result
         self.vwToken = result

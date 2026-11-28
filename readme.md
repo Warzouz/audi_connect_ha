@@ -5,6 +5,19 @@
 [![Code Style][blackbadge]][black]
 [![hacs][hacsbadge]](hacs)
 
+## This fork
+
+Personal fork of [audiconnect/audi_connect_ha](https://github.com/audiconnect/audi_connect_ha) (MIT), kept as close to upstream as possible. It adds what was missing to drive an A3 Sportback TFSI e (8Y) on **API level 1**:
+
+- **Lock / unlock** through the Cariad BFF (`access/lock`, `access/unlock`, S-PIN required). Upstream only has the legacy route, which answers 401 on this account.
+- **Window heating** through the Cariad BFF (`windowheating/start`, `windowheating/stop`).
+
+- **Auth0 logins always use API level 1.** Their token is only valid on the Cariad BFF, so with the setup form's default (level 0) every command came back 401.
+- **The legacy `start_climatisation` action works again** on API level 1, with the settings stored in the car.
+- **Stopping climatisation and window heating are confirmed against the car**, so a rejected command is reported instead of passing as a success.
+
+Climatisation start/stop and lock were verified on the car; unlock and window heating are covered by tests only.
+
 ## Notices
 
 > [!Important]
