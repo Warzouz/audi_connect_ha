@@ -249,6 +249,42 @@ class AudiTokenRefreshError(Exception):
     """
 
 
+class AudiCommandError(Exception):
+    """A command the car did not carry out.
+
+    ``reason`` is what a caller needs to decide what to do next, and what the
+    "last command" sensor shows: it separates the car saying no from the car
+    saying nothing, which the bare Exception these used to be could not.
+    """
+
+    reason = "error"
+
+
+class AudiCommandRejected(AudiCommandError):
+    """The car, or the backend on its behalf, answered and refused."""
+
+    reason = "rejected"
+
+
+class AudiCommandNoResponse(AudiCommandError):
+    """Nobody answered in time. The command may or may not still be carried
+    out, which is why sending it again is only safe for commands that end in
+    the same place whether they run once or twice."""
+
+    reason = "no_response"
+
+
+# pendingrequests states that mean the backend gave up waiting for the car, as
+# opposed to the car refusing.
+_NO_RESPONSE_STATUSES = frozenset({"timeout", "polling_timeout"})
+
+
+def _command_failure(message: str, status: Any) -> AudiCommandError:
+    if status in _NO_RESPONSE_STATUSES:
+        return AudiCommandNoResponse(message)
+    return AudiCommandRejected(message)
+
+
 # OAuth errors on a refresh exchange that genuinely need the user to sign in
 # again: the refresh token itself is rejected, and only a fresh grant can fix
 # it. Everything else — invalid_client, a transient blip, a malformed body — is
@@ -299,6 +335,10 @@ class AudiService:
         self._client_id = ""
         self._authorizationServerBaseURLLive = ""
         self._api_level = api_level
+        # Whether the last command's request id was seen to succeed: True
+        # confirmed, False accepted but still in progress when we stopped
+        # asking, None when the command carried no request id to follow.
+        self.last_request_confirmed: bool | None = None
 
         if self._api_level is None:
             self._api_level = DEFAULT_API_LEVEL
@@ -537,6 +577,35 @@ class AudiService:
         _LOGGER.debug("TRIP DATA: td_reset_trip: %s", td_reset_trip)
 
         return TripDataResponse(td_current), TripDataResponse(td_reset_trip)
+
+    async def get_last_trip(self, vin: str, kind: str) -> dict[str, Any] | None:
+        """The last trip of one kind from the Cariad BFF.
+
+            GET {bff}/vehicle/v1/trips/{vin}/{shortterm|longterm|cyclic}/last
+
+        This is where trip statistics live for an account whose token the
+        legacy tripstatistics host refuses, which is every Auth0 login. Route
+        and field names are from WeConnect-python, which reads the same BFF.
+        Unlike the legacy list it returns one trip, the latest, so there is no
+        "since reset" companion to derive.
+
+        Returns None when the car has no trip of that kind.
+        """
+        self._api.use_token(self._bearer_token_json)
+        try:
+            data = await self._api.get(
+                self.__get_cariad_url(
+                    "/vehicle/v1/trips/{vin}/{kind}/last",
+                    vin=vin.upper(),
+                    kind=kind.lower(),
+                )
+            )
+        except ClientResponseError as err:
+            if err.status == 204:
+                return None
+            raise
+        trip = data.get("data") if isinstance(data, dict) else None
+        return trip if isinstance(trip, dict) else None
 
     async def _fill_home_region(self, vin: str):
         # the home-region endpoint returns
@@ -909,12 +978,15 @@ class AudiService:
                     break
                 if status == "successful":
                     _LOGGER.debug("%s %s confirmed for %s", noun, action, vin)
+                    self.last_request_confirmed = True
                     return
-                raise Exception(
+                raise _command_failure(
                     f"{noun} {action} for {vin} was rejected by the vehicle "
-                    f"(request {request_id} reached status {status})"
+                    f"(request {request_id} reached status {status})",
+                    status,
                 )
 
+        self.last_request_confirmed = False
         _LOGGER.warning(
             "%s %s was accepted for %s but not confirmed within %ds. The command "
             "may still be carried out; check the vehicle state after the next "
@@ -1573,15 +1645,17 @@ class AudiService:
                         break  # continue waiting
 
                     if pending_request["status"] == "successful":
+                        self.last_request_confirmed = True
                         return
 
-                    raise Exception(
+                    raise _command_failure(
                         "Request {} reached unexpected status {}".format(
                             request_id, pending_request["status"]
-                        )
+                        ),
+                        pending_request["status"],
                     )
 
-        raise Exception(f"Request {request_id} timed out")
+        raise AudiCommandNoResponse(f"Request {request_id} timed out")
 
     async def check_request_succeeded(
         self, url: str, action: str, successCode: str, failedCode: str, path: str

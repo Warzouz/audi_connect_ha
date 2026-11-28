@@ -12,7 +12,7 @@ from typing import Any
 from aiohttp import ClientResponseError, ClientSession
 
 from .audi_api import AudiAPI
-from .audi_services import AudiAuthError, AudiService
+from .audi_services import AudiAuthError, AudiCommandError, AudiService
 from .util import get_attr, log_exception, parse_datetime, parse_float, parse_int
 import builtins
 
@@ -33,6 +33,94 @@ ACTION_PRE_HEATER = "pre_heater"
 ACTION_ENGINE = "engine"
 
 _INACTIVE_PREHEATER_STATES = frozenset({"off", "invalid", "unsupported", "error", ""})
+
+# How a command ended, as shown by the "last command" sensor.
+COMMAND_SUCCESS = "success"
+COMMAND_UNCONFIRMED = "unconfirmed"
+COMMAND_REJECTED = "rejected"
+COMMAND_NO_RESPONSE = "no_response"
+COMMAND_REFUSED = "refused"
+COMMAND_RATE_LIMITED = "rate_limited"
+COMMAND_ERROR = "error"
+COMMAND_STATUSES = (
+    COMMAND_SUCCESS,
+    COMMAND_UNCONFIRMED,
+    COMMAND_REJECTED,
+    COMMAND_NO_RESPONSE,
+    COMMAND_REFUSED,
+    COMMAND_RATE_LIMITED,
+    COMMAND_ERROR,
+)
+
+# One more try when nobody answered, after a short pause. More than that only
+# spends the request allowance on a car that is asleep or out of coverage.
+COMMAND_RETRIES = 1
+COMMAND_RETRY_DELAY = 5
+
+# Trips are re-read when the odometer moves, and at most this often otherwise:
+# a trip that did not happen cannot have changed.
+TRIP_REFRESH_INTERVAL = timedelta(hours=6)
+# Refusals in a row after which trip statistics are left alone for the session.
+TRIP_MAX_REFUSALS = 3
+TRIP_KINDS = ("shortTerm", "longTerm", "cyclic")
+
+
+def classify_command_failure(exception: BaseException) -> str:
+    """Why a command did not go through, in the terms a user can act on."""
+    if isinstance(exception, AudiCommandError):
+        return exception.reason
+    if isinstance(exception, builtins.TimeoutError):
+        return COMMAND_NO_RESPONSE
+    if isinstance(exception, ClientResponseError):
+        if exception.status == 429:
+            return COMMAND_RATE_LIMITED
+        if exception.status >= 500:
+            return COMMAND_NO_RESPONSE
+        return COMMAND_REFUSED
+    return COMMAND_ERROR
+
+
+def describe_failure(exception: BaseException, vin: str) -> str:
+    """The failure in a form that can be shown and recorded.
+
+    An HTTP error prints its URL, and the URL carries the VIN; the request
+    errors name the VIN outright. Neither belongs in an entity attribute, which
+    is kept in the recorder and shown on dashboards.
+    """
+    if isinstance(exception, ClientResponseError):
+        return f"HTTP {exception.status}"
+    text = str(exception).rstrip("\n") or type(exception).__name__
+    redacted = redact_vin(vin)
+    return text.replace(vin.upper(), redacted).replace(vin.lower(), redacted)
+
+
+def redact_vin(vin: str | None) -> str:
+    """The last four characters only: a VIN identifies a car and its owner."""
+    if not vin:
+        return "unknown"
+    return "*" * max(len(vin) - 4, 0) + vin[-4:].upper()
+
+
+def trip_from_bff(trip: dict[str, Any]) -> dict[str, Any]:
+    """A BFF trip in the shape the trip sensors already read.
+
+    The legacy API reported consumption in tenths and TripDataResponse divided
+    it; the BFF reports the value itself, so nothing is scaled here.
+    """
+    return {
+        "tripID": trip.get("id"),
+        "averageElectricEngineConsumption": trip.get("averageElectricConsumption"),
+        "averageFuelConsumption": trip.get("averageFuelConsumption"),
+        "averageSpeed": trip.get("averageSpeed_kmph"),
+        "mileage": trip.get("mileage_km"),
+        "startMileage": trip.get("startMileage_km"),
+        "traveltime": trip.get("travelTime"),
+        "timestamp": trip.get("tripEndTimestamp"),
+        "overallMileage": trip.get("overallMileage_km"),
+        "zeroEmissionDistance": None,
+        "averageAuxConsumption": trip.get("averageAuxConsumption"),
+        "averageRecuperation": trip.get("averageRecuperation"),
+    }
 
 
 class AudiConnectObserver(ABC):
@@ -78,6 +166,11 @@ class AudiConnectAccount:
         self._excluded_vins = [v.lower() for v in (excluded_vins or [])]
 
         self._observers: list[AudiConnectObserver] = []
+
+        # Commands go to the car one at a time. Two sent together race for the
+        # same vehicle and the second is commonly the one that times out.
+        self._command_lock = asyncio.Lock()
+        self._last_commands: dict[str, dict[str, Any]] = {}
 
     @property
     def refresh_token(self) -> str | None:
@@ -250,16 +343,30 @@ class AudiConnectAccount:
         ):
             vupd = [x for x in self._vehicles if x.vin == vehicle.vin.lower()]
             if len(vupd) > 0:
-                if await vupd[0].update() is False:
-                    self._loggedin = False
+                await vupd[0].update()
+                self._relogin_if_session_rejected(vupd[0])
             else:
                 try:
                     audiVehicle = AudiConnectVehicle(self._audi_service, vehicle)
-                    if await audiVehicle.update() is False:
-                        self._loggedin = False
+                    await audiVehicle.update()
+                    self._relogin_if_session_rejected(audiVehicle)
                     self._vehicles.append(audiVehicle)
                 except Exception:
                     pass
+
+    def _relogin_if_session_rejected(self, vehicle: AudiConnectVehicle) -> None:
+        """Sign in again next time, but only when the session was the problem.
+
+        Any failed poll used to do this. Signing in again spends the refresh
+        token: the provider hands back a new one and retires the old, so a
+        rate limit, a gateway error or one unparsable answer each cost a token
+        exchange that could not have helped, and every exchange is a chance to
+        lose the new token to a dropped connection and be asked to sign in by
+        hand. A 401 on the status report is the one failure a new session
+        fixes.
+        """
+        if vehicle.session_rejected:
+            self._loggedin = False
 
     async def refresh_vehicle_data(self, vin: str):
         redacted_vin = "*" * (len(vin) - 4) + vin[-4:]
@@ -336,45 +443,149 @@ class AudiConnectAccount:
             )
             return False
 
-    async def set_vehicle_lock(self, vin: str, lock: bool):
+    def _vehicle_for(self, vin: str) -> AudiConnectVehicle | None:
+        vin = vin.lower()
+        return next((v for v in self._vehicles if v.vin == vin), None)
+
+    def last_command(self, vin: str) -> dict[str, Any] | None:
+        """How the last command sent to this vehicle ended, or None."""
+        return self._last_commands.get(vin.lower())
+
+    def last_command_failure(self, vin: str) -> str:
+        """One sentence on why the last command failed, for an error shown to
+        the person who pressed the button."""
+        result = self.last_command(vin) or {}
+        status = result.get("status")
+        attempts = result.get("attempts") or 1
+        tries = f" after {attempts} attempts" if attempts > 1 else ""
+        if status == COMMAND_NO_RESPONSE:
+            return f"the vehicle did not answer{tries}"
+        if status == COMMAND_REJECTED:
+            return "the vehicle refused the command"
+        if status == COMMAND_REFUSED:
+            return "Audi refused the command"
+        if status == COMMAND_RATE_LIMITED:
+            return "Audi is limiting requests for now; try again in a few minutes"
+        return "see the log for details"
+
+    def _record_command(
+        self, vin: str, action: str, status: str, attempts: int, message: str | None
+    ) -> None:
+        result = {
+            "action": action,
+            "status": status,
+            "attempts": attempts,
+            "time": datetime.now(UTC),
+            "message": message,
+        }
+        self._last_commands[vin.lower()] = result
+        vehicle = self._vehicle_for(vin)
+        if vehicle is not None:
+            vehicle.record_command(result)
+
+    async def _run_command(
+        self,
+        vin: str,
+        action: str,
+        send: Callable[[], Any],
+        notify_action: str,
+        *,
+        retry: bool = True,
+    ) -> bool:
+        """Send one command and report how it ended.
+
+        Returns True when the car acted on it, or accepted it and was still
+        working when we stopped asking. Everything else is False, with the
+        reason kept for the "last command" sensor and for the error raised to
+        the caller: until now a failure was one line in the log and a button
+        that looked like it had worked.
+
+        ``retry`` allows one more try when nobody answered. It is for commands
+        that end in the same place run once or twice (lock, start, stop); the
+        ones where an unanswered first try that lands late would matter
+        (unlock, engine start) leave it off.
+        """
         if not self._loggedin:
             await self.login()
 
         if not self._loggedin:
+            self._record_command(vin, action, COMMAND_ERROR, 0, "Not signed in to Audi")
             return False
 
+        attempts = 0
+        status = COMMAND_ERROR
+        message: str | None = None
         try:
-            _LOGGER.debug(
-                "Sending %s command to vehicle %s",
-                "lock" if lock else "unlock",
-                vin,
-            )
+            async with self._command_lock:
+                while True:
+                    attempts += 1
+                    self._audi_service.last_request_confirmed = None
+                    _LOGGER.debug(
+                        "Sending command %s to vehicle %s (attempt %s)",
+                        action,
+                        redact_vin(vin),
+                        attempts,
+                    )
+                    try:
+                        await send()
+                    except Exception as exception:  # noqa: BLE001
+                        status = classify_command_failure(exception)
+                        message = describe_failure(exception, vin)
+                        if (
+                            retry
+                            and status == COMMAND_NO_RESPONSE
+                            and attempts <= COMMAND_RETRIES
+                        ):
+                            _LOGGER.warning(
+                                "No answer to %s for vehicle %s, trying once more",
+                                action,
+                                redact_vin(vin),
+                            )
+                            await asyncio.sleep(COMMAND_RETRY_DELAY)
+                            continue
+                        _LOGGER.error(
+                            "Unable to %s vehicle %s: %s",
+                            action.replace("_", " "),
+                            redact_vin(vin),
+                            message,
+                        )
+                        break
+                    confirmed = self._audi_service.last_request_confirmed
+                    status = (
+                        COMMAND_UNCONFIRMED if confirmed is False else COMMAND_SUCCESS
+                    )
+                    message = None
+                    _LOGGER.debug(
+                        "Command %s for vehicle %s ended as %s",
+                        action,
+                        redact_vin(vin),
+                        status,
+                    )
+                    break
 
-            await self._audi_service.set_vehicle_lock(vin, lock)
-
-            _LOGGER.debug(
-                "Successfully %s vehicle %s",
-                "locked" if lock else "unlocked",
-                vin,
-            )
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                "Unable to {action} {vin}".format(
-                    action="lock" if lock else "unlock", vin=vin
-                ),
-            )
-            return False
+            self._record_command(vin, action, status, attempts, message)
+            return status in (COMMAND_SUCCESS, COMMAND_UNCONFIRMED)
         finally:
             try:
-                await self.notify(vin, ACTION_LOCK)
-            except Exception as ex:
+                await self.notify(vin, notify_action)
+            except Exception as ex:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Cloud refresh failed after lock/unlock for %s: %s", vin, ex
+                    "Cloud refresh failed after %s for %s: %s",
+                    action,
+                    redact_vin(vin),
+                    ex,
                 )
+
+    async def set_vehicle_lock(self, vin: str, lock: bool):
+        return await self._run_command(
+            vin,
+            "lock" if lock else "unlock",
+            lambda: self._audi_service.set_vehicle_lock(vin, lock),
+            ACTION_LOCK,
+            # Locking twice is locking. An unlock that went unanswered may still
+            # arrive, and sending a second one is not ours to decide.
+            retry=lock,
+        )
 
     async def set_location_charge_target(self, vin: str, profile_id, target_soc: int):
         """Set a location charging profile's target SoC (the governing value)."""
@@ -503,43 +714,12 @@ class AudiConnectAccount:
             return False
 
     async def set_vehicle_climatisation(self, vin: str, activate: bool):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug(
-                "Sending command to %s climatisation for vehicle %s",
-                "start" if activate else "stop",
-                vin,
-            )
-
-            await self._audi_service.set_climatisation(vin, activate)
-
-            _LOGGER.debug(
-                "Successfully %s climatisation for vehicle %s",
-                "started" if activate else "stopped",
-                vin,
-            )
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                "Unable to {action} climatisation of vehicle {vin}".format(
-                    action="start" if activate else "stop", vin=vin
-                ),
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_CLIMATISATION)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after climatisation for %s: %s", vin, ex
-                )
+        return await self._run_command(
+            vin,
+            "start_climatisation" if activate else "stop_climatisation",
+            lambda: self._audi_service.set_climatisation(vin, activate),
+            ACTION_CLIMATISATION,
+        )
 
     async def start_climate_control(
         self,
@@ -554,18 +734,10 @@ class AudiConnectAccount:
         climatisation_at_unlock: bool | None = None,
         climatisation_mode: str | None = None,
     ):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug(
-                "Sending command to start climate control for vehicle %s with settings - "
-                "Temp(F): %s, Temp(C): %s, Glass Heating: %s, Seat FL: %s, "
-                "Seat FR: %s, Seat RL: %s, Seat RR: %s, "
-                "Climatisation at Unlock: %s, Climatisation Mode: %s",
+        return await self._run_command(
+            vin,
+            "start_climatisation",
+            lambda: self._audi_service.start_climate_control(
                 vin,
                 temp_f,
                 temp_c,
@@ -576,219 +748,56 @@ class AudiConnectAccount:
                 seat_rr,
                 climatisation_at_unlock,
                 climatisation_mode,
-            )
-
-            await self._audi_service.start_climate_control(
-                vin,
-                temp_f,
-                temp_c,
-                glass_heating,
-                seat_fl,
-                seat_fr,
-                seat_rl,
-                seat_rr,
-                climatisation_at_unlock,
-                climatisation_mode,
-            )
-
-            _LOGGER.debug(
-                "Successfully started climate control of vehicle %s",
-                vin,
-            )
-
-            return True
-
-        except Exception:
-            _LOGGER.exception(
-                "Unable to start climate control of vehicle %s",
-                vin,
-            )
-            return False
-        finally:
-            try:
-                await self.notify(vin, ACTION_CLIMATISATION)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after climate control for %s: %s", vin, ex
-                )
+            ),
+            ACTION_CLIMATISATION,
+        )
 
     async def set_battery_charger(self, vin: str, activate: bool, timer: bool):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug(
-                "Sending command to %s%s charger for vehicle %s",
-                "start" if activate else "stop",
-                " timed" if timer else "",
-                vin,
-            )
-
-            await self._audi_service.set_battery_charger(vin, activate, timer)
-
-            _LOGGER.debug(
-                "Successfully %s%s charger for vehicle %s",
-                "started" if activate else "stopped",
-                " timed" if timer else "",
-                vin,
-            )
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                "Unable to {action} charger of vehicle {vin}".format(
-                    action="start" if activate else "stop", vin=vin
-                ),
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_CHARGER)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after charger action for %s: %s", vin, ex
-                )
+        if activate:
+            action = "start_timed_charger" if timer else "start_charger"
+        else:
+            action = "stop_charger"
+        return await self._run_command(
+            vin,
+            action,
+            lambda: self._audi_service.set_battery_charger(vin, activate, timer),
+            ACTION_CHARGER,
+        )
 
     async def set_vehicle_window_heating(self, vin: str, activate: bool):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug(
-                "Sending command to %s window heating for vehicle %s",
-                "start" if activate else "stop",
-                vin,
-            )
-
-            await self._audi_service.set_window_heating(vin, activate)
-
-            _LOGGER.debug(
-                "Successfully %s window heating for vehicle %s",
-                "started" if activate else "stopped",
-                vin,
-            )
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                "Unable to {action} window heating of vehicle {vin}".format(
-                    action="start" if activate else "stop", vin=vin
-                ),
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_WINDOW_HEATING)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after window heating for %s: %s", vin, ex
-                )
+        return await self._run_command(
+            vin,
+            "start_window_heating" if activate else "stop_window_heating",
+            lambda: self._audi_service.set_window_heating(vin, activate),
+            ACTION_WINDOW_HEATING,
+        )
 
     async def set_vehicle_pre_heater(self, vin: str, activate: bool, **kwargs):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug(
-                "Sending command to %s pre-heater for vehicle %s",
-                "start" if activate else "stop",
-                vin,
-            )
-
-            # Pass **kwargs down
-            await self._audi_service.set_pre_heater(vin, activate, **kwargs)
-
-            _LOGGER.debug(
-                "Successfully %s pre-heater for vehicle %s",
-                "started" if activate else "stopped",
-                vin,
-            )
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                "Unable to {action} pre-heater of vehicle {vin}".format(
-                    action="start" if activate else "stop", vin=vin
-                ),
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_PRE_HEATER)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after pre-heater for %s: %s", vin, ex
-                )
+        return await self._run_command(
+            vin,
+            "start_preheater" if activate else "stop_preheater",
+            lambda: self._audi_service.set_pre_heater(vin, activate, **kwargs),
+            ACTION_PRE_HEATER,
+            # Burns fuel: an unanswered start is not sent twice.
+            retry=not activate,
+        )
 
     async def start_engine(self, vin: str):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug("Sending command to start engine for vehicle %s", vin)
-
-            await self._audi_service.start_engine(vin)
-
-            _LOGGER.debug("Successfully started engine of vehicle %s", vin)
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                f"Unable to start engine of vehicle {vin}",
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_ENGINE)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after engine start for %s: %s", vin, ex
-                )
+        return await self._run_command(
+            vin,
+            "start_engine",
+            lambda: self._audi_service.start_engine(vin),
+            ACTION_ENGINE,
+            retry=False,
+        )
 
     async def stop_engine(self, vin: str):
-        if not self._loggedin:
-            await self.login()
-
-        if not self._loggedin:
-            return False
-
-        try:
-            _LOGGER.debug("Sending command to stop engine for vehicle %s", vin)
-
-            await self._audi_service.stop_engine(vin)
-
-            _LOGGER.debug("Successfully stopped engine of vehicle %s", vin)
-
-            return True
-
-        except Exception as exception:
-            log_exception(
-                exception,
-                f"Unable to stop engine of vehicle {vin}",
-            )
-        finally:
-            try:
-                await self.notify(vin, ACTION_ENGINE)
-            except Exception as ex:
-                _LOGGER.warning(
-                    "Cloud refresh failed after engine stop for %s: %s", vin, ex
-                )
+        return await self._run_command(
+            vin,
+            "stop_engine",
+            lambda: self._audi_service.stop_engine(vin),
+            ACTION_ENGINE,
+        )
 
 
 class AudiConnectVehicle:
@@ -809,9 +818,26 @@ class AudiConnectVehicle:
         self.support_climater = not uses_auth0
         self.support_preheater = not uses_auth0
         self.support_charger = not uses_auth0
-        self.support_trip_data = not uses_auth0
+        # Trip statistics exist for an Auth0 login too, on the BFF rather than
+        # on the legacy tripstatistics host that refuses its token.
+        self.support_trip_data = True
+        self._trips_via_bff = uses_auth0
+        self._trips_read_at: datetime | None = None
+        self._trips_read_mileage: Any = None
+        self._trip_refusals = 0
+        self._trip_kinds_absent: set[str] = set()
 
         self.charging_complete_time_frozen = None
+
+        # True when the last status report was answered 401: the one failure
+        # that signing in again can fix.
+        self.session_rejected = False
+        # Health of the polling itself, for the connection sensor.
+        self.last_successful_poll: datetime | None = None
+        self.failed_polls = 0
+        self.last_poll_error: str | None = None
+        # The status report as received, kept for the diagnostics download.
+        self.raw_status: Any = None
 
     @property
     def vin(self):
@@ -855,16 +881,36 @@ class AudiConnectVehicle:
             else:
                 raise
 
+    def record_command(self, result: dict[str, Any]) -> None:
+        """Keep how the last command ended, for the "last command" sensor."""
+        self._vehicle.state["lastCommand"] = result
+
+    def _poll_finished(self, ok: bool, error: str | None = None) -> None:
+        if ok:
+            self.last_successful_poll = datetime.now(UTC)
+            self.failed_polls = 0
+            self.last_poll_error = None
+        else:
+            self.failed_polls += 1
+            if error:
+                self.last_poll_error = error
+
     async def update(self):
         info = ""
         try:
             self._no_error = True
+            self._status_report_ok = False
+            self.session_rejected = False
             info = "statusreport"
             await self.call_update(self.update_vehicle_statusreport, 3)
-            info = "shortterm"
-            await self.call_update(self.update_vehicle_shortterm, 3)
-            info = "longterm"
-            await self.call_update(self.update_vehicle_longterm, 3)
+            if self._trips_via_bff:
+                info = "trips"
+                await self.call_update(self.update_vehicle_trips, 3)
+            else:
+                info = "shortterm"
+                await self.call_update(self.update_vehicle_shortterm, 3)
+                info = "longterm"
+                await self.call_update(self.update_vehicle_longterm, 3)
             info = "position"
             await self.call_update(self.update_vehicle_position, 3)
             info = "climater"
@@ -873,9 +919,16 @@ class AudiConnectVehicle:
             # await self.call_update(self.update_vehicle_charger, 3)
             info = "preheater"
             await self.call_update(self.update_vehicle_preheater, 3)
+            # The status report is what every entity reads. A poll counts as
+            # good when that one came through, whatever the optional extras did.
+            self._poll_finished(
+                self._status_report_ok,
+                None if self._status_report_ok else "no status report",
+            )
             # Return True on success, False on error
             return self._no_error
         except Exception as exception:
+            self._poll_finished(False, f"{info}: {type(exception).__name__}")
             log_exception(
                 exception,
                 f"Unable to update vehicle data {info} of {self._redacted_vin}",
@@ -900,8 +953,10 @@ class AudiConnectVehicle:
             # the update still reports success. Same handling as the 403/502 case
             # below: keep the last known values, mark the update failed so it
             # surfaces, and skip the overwrite.
+            self.raw_status = getattr(status, "raw", None)
             if status.all_jobs_errored:
                 self._no_error = False
+                self.last_poll_error = "Audi answered with errors only"
                 _LOGGER.warning(
                     "Vehicle status report for %s came back with only errors "
                     "(transient CARIAD outage); keeping the last known values.",
@@ -941,10 +996,14 @@ class AudiConnectVehicle:
             # Update other states
             for state in status.states:
                 self._vehicle.state[state["name"]] = state["value"]
+            self._status_report_ok = True
 
         except builtins.TimeoutError:
             raise
         except ClientResponseError as resp_exception:
+            self.last_poll_error = f"HTTP {resp_exception.status}"
+            if resp_exception.status == 401:
+                self.session_rejected = True
             if resp_exception.status == 404:
                 self.support_status_report = False
             elif resp_exception.status in (403, 502):
@@ -962,6 +1021,7 @@ class AudiConnectVehicle:
                     f"Unable to obtain the vehicle status report of {self._redacted_vin}",
                 )
         except Exception as exception:
+            self.last_poll_error = type(exception).__name__
             self.log_exception_once(
                 exception,
                 f"Unable to obtain the vehicle status report of {self._redacted_vin}",
@@ -1326,6 +1386,78 @@ class AudiConnectVehicle:
                 exception,
                 f"Unable to obtain the vehicle charger state for {self._redacted_vin}",
             )
+
+    async def update_vehicle_trips(self):
+        """Trip statistics from the BFF, for accounts the legacy host refuses.
+
+        Read on the first poll, again whenever the odometer has moved, and
+        otherwise every few hours: a trip that did not happen has not changed,
+        and three extra requests on every poll would be spent on nothing.
+        """
+        redacted_vin = self._redacted_vin
+        if not self.support_trip_data:
+            return
+
+        now = datetime.now(UTC)
+        mileage = self.mileage
+        if (
+            self._trips_read_at is not None
+            and mileage == self._trips_read_mileage
+            and now - self._trips_read_at < TRIP_REFRESH_INTERVAL
+        ):
+            return
+
+        for kind in TRIP_KINDS:
+            if kind in self._trip_kinds_absent:
+                continue
+            key = kind.lower() + "_current"
+            try:
+                trip = await self._audi_service.get_last_trip(self._vehicle.vin, kind)
+            except builtins.TimeoutError:
+                raise
+            except ClientResponseError as cre:
+                if cre.status == 404:
+                    # No such statistic on this car. Not asked for again.
+                    self._trip_kinds_absent.add(kind)
+                    self._vehicle.state.pop(key, None)
+                    continue
+                if cre.status in (401, 403):
+                    self._trip_refusals += 1
+                    if self._trip_refusals >= TRIP_MAX_REFUSALS:
+                        _LOGGER.info(
+                            "TRIP DATA: Trip statistics refused %s times for VIN: "
+                            "%s; not asking again until the next restart.",
+                            self._trip_refusals,
+                            redacted_vin,
+                        )
+                        self.support_trip_data = False
+                    return
+                _LOGGER.debug(
+                    "TRIP DATA: Status %s while reading %s trip for VIN: %s",
+                    cre.status,
+                    kind,
+                    redacted_vin,
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.error(
+                    "TRIP DATA: An unexpected error occurred while updating trip "
+                    "data for VIN: %s. Error: %s",
+                    redacted_vin,
+                    e,
+                )
+                return
+
+            if trip is None:
+                self._vehicle.state.pop(key, None)
+            else:
+                self._vehicle.state[key] = trip_from_bff(trip)
+
+        self._trip_refusals = 0
+        self._trips_read_at = now
+        self._trips_read_mileage = mileage
+        if len(self._trip_kinds_absent) == len(TRIP_KINDS):
+            self.support_trip_data = False
 
     async def update_vehicle_longterm(self):
         await self.update_vehicle_tripdata("longTerm")
@@ -2543,6 +2675,131 @@ class AudiConnectVehicle:
         check = self._vehicle.state.get("longterm_reset")
         if check:
             return True
+
+    @property
+    def cyclic_current(self):
+        """The trip since the last refuel or charge, where the car keeps one."""
+        return self._vehicle.state.get("cyclic_current") or None
+
+    @property
+    def cyclic_current_supported(self):
+        return bool(self._vehicle.state.get("cyclic_current"))
+
+    @property
+    def window_heating_state(self) -> str | None:
+        """ "on", "off" or "invalid" as the car reports it, None when the car
+        does not report window heating at all."""
+        return self._vehicle.state.get("windowHeatingState")
+
+    @property
+    def window_heating_active(self) -> bool | None:
+        """Whether the window heating is running. None when the car has no
+        answer, which is not the same as off."""
+        state = self.window_heating_state
+        if state == "on":
+            return True
+        if state == "off":
+            return False
+        return None
+
+    @property
+    def window_heating_active_supported(self) -> bool:
+        return self.window_heating_state is not None
+
+    @property
+    def window_heating_by_location(self) -> dict[str, str] | None:
+        return self._vehicle.state.get("windowHeatingByLocation")
+
+    @property
+    def warning_lights(self) -> list[dict[str, Any]] | None:
+        """The warning lights that are lit. An empty list is "none"; None is
+        "the car did not say"."""
+        value = self._vehicle.state.get("warningLights")
+        return value if isinstance(value, list) else None
+
+    @property
+    def warning_lights_active(self) -> bool | None:
+        lights = self.warning_lights
+        return None if lights is None else bool(lights)
+
+    @property
+    def warning_lights_active_supported(self) -> bool:
+        return self.warning_lights is not None
+
+    @property
+    def vehicle_online(self) -> bool | None:
+        """Whether the car is reachable for remote requests right now."""
+        return self._vehicle.state.get("connectionOnline")
+
+    @property
+    def vehicle_online_supported(self) -> bool:
+        return self.vehicle_online is not None
+
+    @property
+    def battery_power_level(self) -> str | None:
+        return self._vehicle.state.get("batteryPowerLevel")
+
+    @property
+    def daily_power_budget_available(self) -> bool | None:
+        return self._vehicle.state.get("dailyPowerBudgetAvailable")
+
+    @property
+    def daily_power_budget_warning(self) -> bool | None:
+        return self._vehicle.state.get("dailyPowerBudgetWarning")
+
+    @property
+    def lv_battery_support(self) -> str | None:
+        return self._vehicle.state.get("lvBatterySupport")
+
+    @property
+    def low_12v_battery(self) -> bool | None:
+        """The car's own warning that the 12 V battery is too low to keep
+        serving remote requests."""
+        return self._vehicle.state.get("insufficientBatteryLevelWarning")
+
+    @property
+    def low_12v_battery_supported(self) -> bool:
+        return self.low_12v_battery is not None
+
+    @property
+    def remote_access_limited(self) -> bool | None:
+        """True when the car says it will not act on remote requests: offline,
+        12 V battery too low, or the day's power allowance used up. The reason
+        a command gets no answer, known before it is sent."""
+        online = self.vehicle_online
+        budget = self.daily_power_budget_available
+        low = self.low_12v_battery
+        if online is None and budget is None and low is None:
+            return None
+        return online is False or budget is False or low is True
+
+    @property
+    def remote_access_limited_supported(self) -> bool:
+        return self.remote_access_limited is not None
+
+    @property
+    def hv_battery_temperature(self) -> float | None:
+        """The warmest point of the high-voltage battery, in Celsius."""
+        return self._vehicle.state.get("hvBatteryTemperatureMax")
+
+    @property
+    def hv_battery_temperature_supported(self) -> bool:
+        return self.hv_battery_temperature is not None
+
+    @property
+    def hv_battery_temperature_min(self) -> float | None:
+        return self._vehicle.state.get("hvBatteryTemperatureMin")
+
+    @property
+    def last_command(self) -> str | None:
+        """How the last command sent from here ended."""
+        result = self._vehicle.state.get("lastCommand")
+        return result.get("status") if isinstance(result, dict) else None
+
+    @property
+    def last_command_details(self) -> dict[str, Any] | None:
+        result = self._vehicle.state.get("lastCommand")
+        return result if isinstance(result, dict) else None
 
     @property
     def is_moving(self):

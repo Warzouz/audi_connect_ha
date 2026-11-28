@@ -14,12 +14,16 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import AudiRuntimeData
-from .audi_entity import AudiEntity, entity_unique_id, should_create_entity
+from .audi_entity import (
+    AudiEntity,
+    command_failed,
+    entity_unique_id,
+    should_create_entity,
+)
 from .coordinator import AudiDataUpdateCoordinator
 
 _ATTR_KEY = "climatisation_state"
@@ -171,17 +175,13 @@ class AudiClimate(AudiEntity, ClimateEntity, RestoreEntity):
         if not await connection.start_climate_control(
             self._vehicle.vin, temp_c=self.native_target_temperature
         ):
-            raise HomeAssistantError(
-                "Failed to start climatisation; see the log for details"
-            )
+            raise command_failed(connection, self._vehicle.vin, "start climatisation")
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self) -> None:
         connection = self.coordinator.account.connection
         if not await connection.set_vehicle_climatisation(self._vehicle.vin, False):
-            raise HomeAssistantError(
-                "Failed to stop climatisation; see the log for details"
-            )
+            raise command_failed(connection, self._vehicle.vin, "stop climatisation")
         await self.coordinator.async_request_refresh()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
