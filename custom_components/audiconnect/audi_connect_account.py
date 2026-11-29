@@ -87,10 +87,14 @@ def describe_failure(exception: BaseException, vin: str) -> str:
     errors name the VIN outright. Neither belongs in an entity attribute, which
     is kept in the recorder and shown on dashboards.
     """
-    if isinstance(exception, ClientResponseError):
-        return f"HTTP {exception.status}"
-    text = str(exception).rstrip("\n") or type(exception).__name__
     redacted = redact_vin(vin)
+    if isinstance(exception, ClientResponseError):
+        text = f"HTTP {exception.status}"
+        detail = getattr(exception, "audi_detail", None)
+        if detail:
+            text = f"{text}: {detail}"
+    else:
+        text = str(exception).rstrip("\n") or type(exception).__name__
     return text.replace(vin.upper(), redacted).replace(vin.lower(), redacted)
 
 
