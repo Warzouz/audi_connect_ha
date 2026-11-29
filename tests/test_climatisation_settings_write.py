@@ -67,6 +67,21 @@ def test_a_field_the_car_did_not_report_can_still_be_set():
     assert body["zoneRearLeftEnabled"] is True
 
 
+def test_a_new_target_temperature_replaces_the_reported_spellings():
+    """The car reports targetTemperature_C and _F and takes targetTemperature
+    with its unit. The reported pair must not travel next to the new value."""
+    current = settings()
+    assert "targetTemperature_C" in current  # control
+    body = build_climatisation_settings_update(current, targetTemperature=24)
+    assert body["targetTemperature"] == 24
+    assert body["targetTemperatureUnit"] == "celsius"
+    assert "targetTemperature_C" not in body
+    assert "targetTemperature_F" not in body
+    # Everything else is still round-tripped.
+    for field in ("climatizationAtUnlock", "windowHeatingEnabled"):
+        assert body[field] == current[field], field
+
+
 @pytest.mark.parametrize("bad", ["targetSOC_pct", "mode", "honk", "zoneFrontLeft"])
 def test_a_field_that_is_not_a_setting_is_refused(bad):
     """A typo becomes an error here rather than a field the car silently
@@ -186,3 +201,50 @@ def test_the_lambdas_bound_their_own_field():
         if d.key.startswith("climatisation_"):
             asyncio.run(d.turn_on_fn(Conn(), "VIN1"))
     assert len(fields) == 6, f"expected six distinct fields, got {fields}"
+
+
+def test_the_put_says_it_is_json():
+    from custom_components.audiconnect import audi_services
+
+    seen = {}
+
+    class HeaderApi(Api):
+        async def request(self, method, url, data=None, headers=None, **kw):
+            seen.update(headers or {})
+
+    svc = object.__new__(audi_services.AudiService)
+    svc._api = HeaderApi(settings())
+    svc._bearer_token_json = {"access_token": "x"}
+    svc._country = "DE"
+    svc._api_level = 1
+    asyncio.run(svc.set_climatisation_settings("VIN1", targetTemperature=22))
+    assert seen["Content-Type"] == "application/json"
+
+
+# --- the account method -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("asked", "sent"), [(24.0, 24), (22.5, 22.5), (22.4, 22.5), (19, 19)]
+)
+def test_the_target_goes_out_in_half_degrees_whole_numbers_as_integers(asked, sent):
+    from custom_components.audiconnect.audi_connect_account import AudiConnectAccount
+
+    calls = []
+
+    class Service:
+        async def set_climatisation_settings(self, vin, **changes):
+            calls.append((vin, changes))
+
+    account = object.__new__(AudiConnectAccount)
+    account._audi_service = Service()
+
+    async def run_command(vin, action, send, notify_action, **kw):
+        assert action == "set_target_temperature"
+        await send()
+        return True
+
+    account._run_command = run_command
+    assert asyncio.run(account.set_climatisation_target_temperature("VIN1", asked))
+    assert calls == [("VIN1", {"targetTemperature": sent})]
+    assert type(calls[0][1]["targetTemperature"]) is type(sent)

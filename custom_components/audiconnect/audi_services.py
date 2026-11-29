@@ -63,6 +63,15 @@ _CLIMATISATION_SETTING_FIELDS = frozenset(
 )
 
 
+# How the car reports its target temperature. Read-only spellings: a write names
+# the value targetTemperature and says which unit it is in.
+_REPORTED_TARGET_TEMPERATURE_FIELDS = (
+    "targetTemperature_C",
+    "targetTemperature_F",
+    "targetTemperature_K",
+)
+
+
 def build_climatisation_settings_update(value: dict, **changes: Any) -> dict:
     """Pure read-modify-write core for the climatisation settings.
 
@@ -87,6 +96,13 @@ def build_climatisation_settings_update(value: dict, **changes: Any) -> dict:
         raise ValueError(f"Not climatisation settings: {sorted(unknown)}")
 
     body = {k: v for k, v in value.items() if k != "carCapturedTimestamp"}
+    if "targetTemperature" in changes:
+        # The car reports its target as targetTemperature_C and _F, and takes a
+        # new one as targetTemperature with its unit. Left in, the reported pair
+        # would travel next to the new value and contradict it.
+        for reported in _REPORTED_TARGET_TEMPERATURE_FIELDS:
+            body.pop(reported, None)
+        body["targetTemperatureUnit"] = "celsius"
     body.update(changes)
     return body
 
@@ -1122,7 +1138,10 @@ class AudiService:
         current = await self.get_climatisation_settings_raw(vin)
         body = build_climatisation_settings_update(current, **changes)
 
-        headers = {"Authorization": "Bearer " + self._bearer_token_json["access_token"]}
+        headers = {
+            "Authorization": "Bearer " + self._bearer_token_json["access_token"],
+            "Content-Type": "application/json",
+        }
         await self._api.request(
             "PUT",
             self.__get_cariad_url_for_vin(vin, "climatisation/settings"),

@@ -183,6 +183,7 @@ def test_added_to_hass_actually_calls_the_restore(monkeypatch):
 
 
 def test_setting_a_temperature_while_off_does_not_start_the_car():
+    """A car that reports no settings: the value is held here, nothing is sent."""
     connection = RecordingConnection()
     coordinator, entity = build("off", connection)
     asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 19.5}))
@@ -191,11 +192,104 @@ def test_setting_a_temperature_while_off_does_not_start_the_car():
     assert coordinator.refreshed == 0
 
 
+def test_setting_a_temperature_while_off_stores_it_in_the_car():
+    """Found on a live A3 on 2026-11-29: the car reported 21, the entity showed
+    and sent the car's own reading, so a new value set while off was written
+    nowhere and the display snapped straight back to 21."""
+    connection = RecordingConnection()
+    coordinator, entity = build(
+        "off", connection, climatisation_target_temperature=21.0
+    )
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    assert connection.calls == [
+        ("set_climatisation_target_temperature", (VIN, 24.0), {})
+    ]
+    # Shown at once, although the car still reports the old value.
+    assert entity.target_temperature == 24.0
+    assert coordinator.refreshed == 1
+
+
+def test_the_requested_temperature_holds_until_the_car_reports_a_change():
+    connection = RecordingConnection()
+    _, entity = build("off", connection, climatisation_target_temperature=21.0)
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+
+    # The refresh right after the write still reads the old value.
+    entity._handle_coordinator_update()
+    assert entity.target_temperature == 24.0
+
+    # The car reports the new one: its reading is the source again.
+    entity._vehicle.climatisation_target_temperature = 24.0
+    entity._handle_coordinator_update()
+    assert entity.target_temperature == 24.0
+    assert entity._requested_at is None
+
+    # A later change made in the myAudi app shows.
+    entity._vehicle.climatisation_target_temperature = 22.5
+    entity._handle_coordinator_update()
+    assert entity.target_temperature == 22.5
+
+
+def test_a_change_made_elsewhere_during_the_wait_wins():
+    """The car reports something other than before the write and other than
+    what was asked: that is the truth, not our request."""
+    connection = RecordingConnection()
+    _, entity = build("off", connection, climatisation_target_temperature=21.0)
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    entity._vehicle.climatisation_target_temperature = 19.0
+    entity._handle_coordinator_update()
+    assert entity.target_temperature == 19.0
+
+
+def test_a_temperature_the_car_never_reports_back_stops_being_shown(monkeypatch):
+    connection = RecordingConnection()
+    _, entity = build("off", connection, climatisation_target_temperature=21.0)
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    assert entity.target_temperature == 24.0
+
+    later = climate_mod.dt_util.utcnow() + climate_mod._REQUESTED_TARGET_MAX_AGE * 2
+    monkeypatch.setattr(climate_mod.dt_util, "utcnow", lambda: later)
+    assert entity.target_temperature == 21.0
+
+
+def test_a_refused_temperature_raises_and_keeps_the_cars_value():
+    connection = RecordingConnection(result=False)
+    coordinator, entity = build(
+        "off", connection, climatisation_target_temperature=21.0
+    )
+    with pytest.raises(HomeAssistantError):
+        asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    assert entity.target_temperature == 21.0
+    assert coordinator.refreshed == 0
+
+
 def test_setting_a_temperature_while_running_re_sends_it():
     connection = RecordingConnection()
     _, entity = build("heating", connection)
     asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 19.5}))
     assert connection.calls == [("start_climate_control", (VIN,), {"temp_c": 19.5})]
+
+
+def test_while_running_the_new_temperature_is_sent_not_the_cars_reading():
+    """The start used to carry native_target_temperature, which prefers the
+    car's reading: asking for 24 on a car set to 21 re-sent 21."""
+    connection = RecordingConnection()
+    _, entity = build("heating", connection, climatisation_target_temperature=21.0)
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    assert connection.calls == [("start_climate_control", (VIN,), {"temp_c": 24.0})]
+    assert entity.target_temperature == 24.0
+
+
+def test_turn_on_sends_the_temperature_just_asked_for():
+    connection = RecordingConnection()
+    _, entity = build("off", connection, climatisation_target_temperature=21.0)
+    asyncio.run(entity.async_set_temperature(**{ATTR_TEMPERATURE: 24.0}))
+    asyncio.run(entity.async_turn_on())
+    assert connection.calls[-1] == (
+        "start_climate_control",
+        (VIN,),
+        {"temp_c": 24.0},
+    )
 
 
 # --- the write paths --------------------------------------------------------------
