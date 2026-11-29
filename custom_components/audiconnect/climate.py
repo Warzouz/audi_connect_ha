@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -13,9 +14,10 @@ from homeassistant.components.climate import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from . import AudiRuntimeData
 from .audi_entity import (
@@ -31,6 +33,10 @@ _ATTR_KEY = "climatisation_state"
 _MIN_TEMP_C = 15
 _MAX_TEMP_C = 30
 _DEFAULT_TEMP_C = 21.0
+# How long a temperature the car accepted is shown before the car reports it
+# back. Past that the entity shows what the car says again: a value the car
+# never took must not stay on screen as if it had.
+_REQUESTED_TARGET_MAX_AGE = timedelta(minutes=30)
 # What the car reports when climatisation is doing nothing. Anything else is a
 # running mode, so unknown modes read as on rather than silently as off.
 _INACTIVE_STATES = frozenset({"off", "invalid", "unsupported", "error", ""})
@@ -64,6 +70,12 @@ class AudiClimate(AudiEntity, ClimateEntity, RestoreEntity):
     the car reports in climatisationSettings. The locally held value is only a
     fallback for a car that does not report one, and for the moment between
     asking for a change and the car confirming it.
+
+    A new target is written to the car's stored settings, so it is what the next
+    start uses, whoever sends it: this entity, the scheduled preheat or the
+    myAudi app. Before 3.0.3 the value was only kept here while the car's own
+    reading was shown and sent, so a change made while the car was off went
+    nowhere and the entity snapped back to what the car had.
     """
 
     _backing_attr = _ATTR_KEY
@@ -95,6 +107,9 @@ class AudiClimate(AudiEntity, ClimateEntity, RestoreEntity):
         super().__init__(coordinator, vehicle)
         self._attr_unique_id = entity_unique_id(vehicle, "climate", "climatisation")
         self._attr_native_target_temperature = _DEFAULT_TEMP_C
+        # Set while a target the car accepted has not been reported back yet.
+        self._requested_at: datetime | None = None
+        self._reported_at_request: float | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -119,12 +134,43 @@ class AudiClimate(AudiEntity, ClimateEntity, RestoreEntity):
     def _is_running(self) -> bool:
         return self._state not in _INACTIVE_STATES
 
+    def _reported_target(self) -> float | None:
+        reported = getattr(self._vehicle, "climatisation_target_temperature", None)
+        if isinstance(reported, bool) or not isinstance(reported, (int, float)):
+            return None
+        return float(reported)
+
+    def _awaiting_report(self) -> bool:
+        """Whether a target the car accepted is still to be reported back."""
+        if self._requested_at is None:
+            return False
+        if dt_util.utcnow() - self._requested_at > _REQUESTED_TARGET_MAX_AGE:
+            self._requested_at = None
+            self._reported_at_request = None
+            return False
+        return True
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        # Stop holding the requested value as soon as the car reports anything
+        # other than what it said before the write, whether or not it matches
+        # what was asked for: a change made in the myAudi app must show too.
+        if (
+            self._requested_at is not None
+            and self._reported_target() != self._reported_at_request
+        ):
+            self._requested_at = None
+            self._reported_at_request = None
+        super()._handle_coordinator_update()
+
     @property
     def native_target_temperature(self) -> float | None:
-        """Prefer what the car reports over what we last asked for."""
-        reported = getattr(self._vehicle, "climatisation_target_temperature", None)
-        if isinstance(reported, (int, float)):
-            return float(reported)
+        """What the car reports, or what it has just been asked to take."""
+        if self._awaiting_report():
+            return self._attr_native_target_temperature
+        reported = self._reported_target()
+        if reported is not None:
+            return reported
         return self._attr_native_target_temperature
 
     @property
@@ -187,12 +233,29 @@ class AudiClimate(AudiEntity, ClimateEntity, RestoreEntity):
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
-        self._attr_native_target_temperature = float(temperature)
-        self.async_write_ha_state()
-        # Re-send only if it is already running, so setting a temperature while
-        # off does not start the car climatising.
+        target = float(temperature)
+        connection = self.coordinator.account.connection
+        vin = self._vehicle.vin
         if self._is_running:
-            await self.async_turn_on()
+            # Already running: the start is what carries a temperature to a
+            # climatisation in progress, and it stores it in the car as well.
+            sent = await connection.start_climate_control(vin, temp_c=target)
+        elif self._reported_target() is None:
+            # A car that reports no settings has nowhere to store one. The value
+            # is kept here and goes out with the next start, as before.
+            self._attr_native_target_temperature = target
+            self.async_write_ha_state()
+            return
+        else:
+            # Off: store it in the car and start nothing.
+            sent = await connection.set_climatisation_target_temperature(vin, target)
+        if not sent:
+            raise command_failed(connection, vin, "set the target temperature")
+        self._reported_at_request = self._reported_target()
+        self._requested_at = dt_util.utcnow()
+        self._attr_native_target_temperature = target
+        self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()
 
 
 __all__ = ["AudiClimate", "async_setup_entry"]

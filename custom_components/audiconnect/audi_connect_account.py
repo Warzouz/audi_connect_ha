@@ -657,6 +657,28 @@ class AudiConnectAccount:
                     ex,
                 )
 
+    async def set_climatisation_target_temperature(
+        self, vin: str, temp_c: float
+    ) -> bool:
+        """Store a new target temperature in the car, without starting anything.
+
+        The next climatisation start, from here, from the scheduled preheat or
+        from the myAudi app, uses it.
+        """
+        # The car stores half degrees. A whole number goes out as one, the way
+        # the climatisation start has always sent it.
+        target: float | int = round(float(temp_c) * 2) / 2
+        if float(target).is_integer():
+            target = int(target)
+        return await self._run_command(
+            vin,
+            "set_target_temperature",
+            lambda: self._audi_service.set_climatisation_settings(
+                vin, targetTemperature=target
+            ),
+            ACTION_CLIMATISATION,
+        )
+
     async def flash_lights(self, vin: str, duration_s: int = 10) -> bool:
         """Flash the vehicle's lights. Never sounds the horn."""
         if not self._loggedin:
