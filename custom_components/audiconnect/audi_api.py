@@ -22,6 +22,54 @@ TIMEOUT = 30
 _LOGGER = logging.getLogger(__name__)
 
 
+# Longest server explanation kept with a failed request.
+ERROR_DETAIL_MAX = 240
+
+
+async def _body_text(response: Any) -> str:
+    try:
+        return await response.text()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def error_detail(body: str | None) -> str | None:
+    """The server's own words for a refusal, short enough to show.
+
+    The Cariad gateway answers errors with ``{"error": {"message", "info",
+    "code", "group", "retry"}}``. Those fields are kept when present. Plain
+    text is cut to its first line, and a proxy's HTML page is dropped.
+    """
+    if not body or not body.strip():
+        return None
+    text = body.strip()
+    try:
+        data = json_loads(text)
+    except Exception:  # noqa: BLE001
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error", data)
+        if isinstance(error, dict):
+            parts = []
+            for key in ("message", "info", "description", "errorCode", "code"):
+                value = error.get(key)
+                if value not in (None, "") and not isinstance(value, (dict, list)):
+                    parts.append(
+                        f"{key}={value}" if key in ("code", "errorCode") else str(value)
+                    )
+            for key in ("group", "retry"):
+                if error.get(key) is not None:
+                    parts.append(f"{key}={error[key]}")
+            if parts:
+                return " | ".join(parts)[:ERROR_DETAIL_MAX]
+        elif isinstance(error, str) and error:
+            return error[:ERROR_DETAIL_MAX]
+    if data is not None or text.startswith("<"):
+        # Valid JSON with nothing to say, or a proxy's HTML page.
+        return None
+    return text.splitlines()[0][:ERROR_DETAIL_MAX]
+
+
 class AudiAPI:
     HDR_XAPP_VERSION = "4.31.0"
     HDR_USER_AGENT = "Android/4.31.0 (Build 800341641.root project 'myaudi_android'.ext.buildTime) Android/13"
@@ -153,12 +201,17 @@ class AudiAPI:
                                     url,
                                     await response.text(),
                                 )
-                        raise ClientResponseError(
+                        error = ClientResponseError(
                             response.request_info,
                             response.history,
                             status=response.status,
                             message=response.reason,
                         )
+                        # What the server said about the refusal. "502" alone
+                        # does not tell a car that cannot do something from a
+                        # gateway having a bad minute.
+                        error.audi_detail = error_detail(await _body_text(response))
+                        raise error
 
         except asyncio.CancelledError as err:
             if DEBUG_VERBOSE:
